@@ -23,6 +23,9 @@ jobs:
       - name: tasalio_dio
         working-directory: tasalio_dio
         run: flutter pub get && dart analyze && flutter test
+      - name: tasalio_http
+        working-directory: tasalio_http
+        run: flutter pub get && dart analyze && flutter test
 
   spec:
     runs-on: ubuntu-latest

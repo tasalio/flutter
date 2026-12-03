@@ -3,15 +3,12 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:ui';
 
-import 'package:package_info_plus/package_info_plus.dart';
-
 import 'data.dart';
 
 const _os = {'android': 'Android', 'ios': 'iOS', 'macos': 'macOS', 'linux': 'Linux', 'windows': 'Windows', 'fuchsia': 'Fuchsia'};
 
-/// The device from dart:io, the engine and libc, and the app's build from its package info.
-/// Each part that cannot be read is left out.
-Future<Props> about() async {
+/// The device from dart:io, the engine and libc. Each part that cannot be read is left out.
+Props about() {
   final out = <String, Object?>{r'$os': _os[Platform.operatingSystem] ?? Platform.operatingSystem};
   void read(void Function() fn) {
     try {
@@ -40,15 +37,6 @@ Future<Props> about() async {
     out[r'$screen_height'] = size.height.round();
   });
   read(() => out[r'$locale'] = PlatformDispatcher.instance.locale.toLanguageTag());
-  try {
-    final p = await PackageInfo.fromPlatform().timeout(const Duration(seconds: 5));
-    if (p.version.isNotEmpty) {
-      out[r'$app_version'] = p.version;
-      if (p.buildNumber.isNotEmpty) out[r'$app_build'] = p.buildNumber;
-    }
-  } catch (_) {
-    // no package info: the release comes from options or TASALIO_RELEASE alone
-  }
   out.removeWhere((_, v) => v == null || v == '');
   return out;
 }

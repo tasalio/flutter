@@ -1,6 +1,8 @@
-import 'package:http/http.dart' as http;
+/// Tasalio for package:http: `TasalioHttpClient()`.
+library;
 
-import 'client.dart';
+import 'package:http/http.dart' as http;
+import 'package:tasalio_flutter/tasalio_flutter.dart';
 
 /// A `package:http` client that adds `traceparent` and `baggage` to requests for `tracePropagationTargets`
 /// and leaves a breadcrumb for every request. It returns and throws exactly what the inner client does.

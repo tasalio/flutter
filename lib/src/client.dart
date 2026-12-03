@@ -6,7 +6,6 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'data.dart';
@@ -17,6 +16,7 @@ import 'stack.dart';
 import 'version.dart';
 
 const lib = 'tasalio-flutter';
+const _userAgent = '$lib/$sdkVersion';
 const _envRelease = String.fromEnvironment('TASALIO_RELEASE');
 const _envTracesRate = String.fromEnvironment('TASALIO_TRACES_SAMPLE_RATE');
 const _scopeKey = #tasalio.scope;
@@ -93,7 +93,6 @@ class TasalioScope {
 class TasalioClient {
   TasalioClient._(this._o) {
     _log = Log(_o.logger ?? defaultLogger, _o.debug);
-    _http = _o.transport ?? http.Client();
     _redact = _o.redactedKeys;
     _errorRate = _rate(_o.errorSampleRate, 'errorSampleRate');
     _eventRate = _rate(_o.eventSampleRate, 'eventSampleRate');
@@ -117,7 +116,8 @@ class TasalioClient {
 
   final TasalioOptions _o;
   late final Log _log;
-  late final http.Client _http;
+  late final HttpClient? _io = _o.transport == null ? HttpClient() : null;
+  late final TasalioTransport _transport = _o.transport ?? _ioSend;
   late final List<String> _redact;
   late final Set<String> _app;
   late double _errorRate, _eventRate, _tracesRate;
@@ -165,9 +165,8 @@ class TasalioClient {
           _log.debug('storage could not be read: $e');
         }
       }
-      _info = await about();
-      final version = _info[r'$app_version'], build = _info[r'$app_build'];
-      _release = _o.release ?? (_envRelease.isNotEmpty ? _envRelease : null) ?? (version == null ? null : build == null ? '$version' : '$version+$build');
+      _info = about();
+      _release = _o.release ?? (_envRelease.isNotEmpty ? _envRelease : null);
       _d?.context = jsonEncode({r'$lib': lib, r'$lib_version': sdkVersion, r'$spec': specVersion, r'$environment': _o.environment, r'$release': ?_release});
       _begin(_kv['tsl_consent']);
       for (final i in [if (_o.defaultIntegrations) ...[TasalioIntegration.errors(), TasalioIntegration.lifecycle()], ..._o.integrations]) {
@@ -188,8 +187,9 @@ class TasalioClient {
   Future<void> _config() async {
     Object? body;
     try {
-      final res = await _http.get(Uri.parse('$_host/v1/config'), headers: {'X-Tasalio-Key': _o.key!}).timeout(Duration(milliseconds: _o.requestTimeoutMs));
-      if (res.statusCode == 200) body = jsonDecode(res.body);
+      final headers = {'X-Tasalio-Key': _o.key!, 'User-Agent': _userAgent};
+      final res = await _transport('GET', Uri.parse('$_host/v1/config'), headers, const []).timeout(Duration(milliseconds: _o.requestTimeoutMs));
+      if (res.status == 200) body = jsonDecode(res.body);
     } catch (_) {
       // the local options stand
     }
@@ -248,21 +248,32 @@ class TasalioClient {
     try {
       final raw = utf8.encode(body);
       final zipped = compress && raw.length >= 1024 ? gzip.encode(raw) : null;
-      final req = http.Request('POST', Uri.parse('$_host$path'))
-        ..followRedirects = false
-        ..headers.addAll({'Content-Type': 'application/json', 'X-Tasalio-Key': _o.key!, if (zipped != null) 'Content-Encoding': 'gzip'})
-        ..bodyBytes = zipped ?? raw;
-      final res = await _http.send(req).then(http.Response.fromStream).timeout(Duration(milliseconds: _o.requestTimeoutMs));
+      final headers = {'Content-Type': 'application/json', 'X-Tasalio-Key': _o.key!, 'User-Agent': _userAgent, if (zipped != null) 'Content-Encoding': 'gzip'};
+      final res = await _transport('POST', Uri.parse('$_host$path'), headers, zipped ?? raw).timeout(Duration(milliseconds: _o.requestTimeoutMs));
       Object? json;
       try {
         json = res.body.isEmpty ? null : jsonDecode(res.body);
       } catch (_) {
         // a body that is not JSON carries no code
       }
-      return (status: res.statusCode, body: json, retryAfter: retryAfter(res.headers['retry-after']), categories: res.headers['x-ratelimit-categories'] ?? '');
+      return (status: res.status, body: json, retryAfter: retryAfter(res.headers['retry-after']), categories: res.headers['x-ratelimit-categories'] ?? '');
     } catch (_) {
       return noReply;
     }
+  }
+
+  Future<TasalioReply> _ioSend(String method, Uri url, Map<String, String> headers, List<int> body) async {
+    final req = await _io!.openUrl(method, url);
+    req
+      ..followRedirects = false
+      ..contentLength = body.length;
+    headers.forEach(req.headers.set);
+    req.add(body);
+    final res = await req.close();
+    final text = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
+    final out = <String, String>{};
+    res.headers.forEach((name, values) => out[name] = values.join(', '));
+    return (status: res.statusCode, headers: out, body: text);
   }
 
   T? _guard<T>(String name, T Function() fn) {
@@ -776,7 +787,7 @@ class TasalioClient {
       d.stopped = true;
       d.dispose();
       await save();
-      if (_o.transport == null) _http.close();
+      _io?.close();
       return ok && d.size == 0;
     } catch (_) {
       return false;

@@ -9,7 +9,12 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  http: ^1.2.0
+  tasalio_flutter:
+    path: ../
+  tasalio_http:
+    path: ../tasalio_http
+
+dependency_overrides:
   tasalio_flutter:
     path: ../
 

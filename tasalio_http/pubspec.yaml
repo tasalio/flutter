@@ -1,0 +1,19 @@
+name: tasalio_http
+description: Tasalio for package:http. Adds traceparent and baggage to requests for your own API and a breadcrumb for every request.
+version: 0.1.0
+homepage: https://tasalio.com/docs/install/flutter
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.38.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.0
+  tasalio_flutter: ^0.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

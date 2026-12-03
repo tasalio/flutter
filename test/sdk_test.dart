@@ -4,8 +4,6 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:tasalio_flutter/src/data.dart' hide matches;
 import 'package:tasalio_flutter/src/stack.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
@@ -16,16 +14,19 @@ Map<String, dynamic> contract(String name) => jsonDecode(File('spec/contracts/$n
 class Ingest {
   final sent = <Map>[];
   var offline = false;
-  late final client = MockClient((req) async {
-    if (req.url.path == '/v1/config') return http.Response('{}', 200);
+  final agents = <String, String?>{};
+  Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
+    agents[url.path] = headers['User-Agent'];
+    if (url.path == '/v1/config') return (status: 200, headers: <String, String>{}, body: '{}');
     if (offline) throw const SocketException('Network is unreachable');
-    final raw = req.headers['content-encoding'] == 'gzip' ? gzip.decode(req.bodyBytes) : req.bodyBytes;
+    final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
     final json = jsonDecode(utf8.decode(raw)) as Map;
     for (final k in ['batch', 'identify', 'errors']) {
       sent.addAll(((json[k] as List?) ?? const []).cast<Map>());
     }
-    return http.Response('{"received":1,"rejected":0,"errors":[]}', 202);
-  });
+    return (status: 202, headers: <String, String>{}, body: '{"received":1,"rejected":0,"errors":[]}');
+  }
+
   Map? event(String name) => sent.where((e) => e['name'] == name).firstOrNull;
   List<Map> get errors => sent.where((e) => e.containsKey('exceptions')).toList();
 }
@@ -129,25 +130,34 @@ void main() {
     expect(Tasalio.traceHeaders(Uri.parse('https://ingest.test/v1/batch')), isEmpty);
   });
 
-  test('TasalioHttpClient adds the headers, returns and throws what the inner client does, and leaves a breadcrumb', () async {
+  test('every request to ingest names the SDK in User-Agent', () async {
     final ingest = Ingest();
-    await Tasalio.init(options: options(ingest, targets: ['api.shop.test'])).ready;
-    final seen = <http.BaseRequest>[];
-    final failure = const SocketException('down');
-    final client = TasalioHttpClient(MockClient((req) async {
-      seen.add(req);
-      if (req.url.host == 'down.test') throw failure;
-      return http.Response('ok', 201);
-    }));
-    final res = await client.get(Uri.parse('https://api.shop.test/cart?secret=1'));
-    expect((res.statusCode, res.body), (201, 'ok'));
-    expect(seen.single.headers['traceparent'], isNotNull);
-    await expectLater(client.get(Uri.parse('https://down.test/')), throwsA(same(failure)));
-    expect(seen.last.headers.containsKey('traceparent'), false);
-    Tasalio.captureMessage('after requests');
-    await Tasalio.flush();
-    final crumbs = ingest.errors.single['breadcrumbs'] as List;
-    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/cart', 201), ('https://down.test/', 0)]);
+    await Tasalio.init(options: options(ingest)).ready;
+    Tasalio.track('signed_up');
+    Tasalio.captureMessage('boom');
+    expect(await Tasalio.flush(), true);
+    expect(ingest.agents, {for (final p in ['/v1/config', '/v1/batch', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion'});
+  });
+
+  test('the default transport sends over dart:io, names the SDK and never follows a redirect', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final seen = <String, String?>{};
+    server.listen((req) async {
+      seen[req.uri.path] = req.headers.value('user-agent');
+      await req.drain<void>();
+      req.response.statusCode = req.uri.path == '/v1/errors' ? 307 : 202;
+      if (req.uri.path == '/v1/errors') req.response.headers.set('location', '/v1/elsewhere');
+      req.response.write('{"received":1,"rejected":0,"errors":[]}');
+      await req.response.close();
+    });
+    await HttpOverrides.runWithHttpOverrides(() async {
+      await Tasalio.init(options: TasalioOptions(key: 'tsl_pk_test', host: 'http://127.0.0.1:${server.port}', defaultIntegrations: false, logger: (_, _) {})).ready;
+      Tasalio.captureMessage('boom');
+      await Tasalio.flush();
+      await Tasalio.close(0);
+    }, _RealHttp());
+    await server.close();
+    expect(seen, {for (final p in ['/v1/config', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion'});
   });
 
   test('the error handlers report, chain to the handlers already there, and step aside on close', () async {
@@ -213,3 +223,6 @@ void main() {
     expect(ingest.sent[1]['context'][r'$route'], '/users/:id');
   });
 }
+
+/// flutter_test answers every dart:io request with a 400; this lets one test reach a local server.
+class _RealHttp extends HttpOverrides {}

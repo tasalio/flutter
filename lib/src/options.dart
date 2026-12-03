@@ -1,5 +1,3 @@
-import 'package:http/http.dart' as http;
-
 import 'client.dart';
 import 'data.dart';
 
@@ -12,6 +10,12 @@ enum TasalioCookieless { always, onReject, never }
 enum TasalioPersistence { storage, memory }
 
 enum TasalioLevel { fatal, error, warning, info }
+
+/// What ingest answered: the status, the response headers with lowercase names, and the body.
+typedef TasalioReply = ({int status, Map<String, String> headers, String body});
+
+/// Sends one request to ingest without following redirects. The default uses `dart:io`'s `HttpClient`.
+typedef TasalioTransport = Future<TasalioReply> Function(String method, Uri url, Map<String, String> headers, List<int> body);
 
 /// Returns the record, changed or not, or null to drop it.
 typedef TasalioHook = Map<String, Object?>? Function(Map<String, Object?> record);
@@ -66,7 +70,7 @@ class TasalioOptions {
   /// Logs every drop, hold and response. `TASALIO_DEBUG`.
   final bool debug;
 
-  /// Default: `TASALIO_RELEASE`, else `<version>+<build number>` of the app.
+  /// Default: `TASALIO_RELEASE`.
   final String? release;
 
   /// `TASALIO_ENVIRONMENT`.
@@ -124,6 +128,6 @@ class TasalioOptions {
   final int sessionTimeoutMs;
   final int sessionMaxMs;
 
-  /// The HTTP client used for every request to ingest.
-  final http.Client? transport;
+  /// Sends every request to ingest.
+  final TasalioTransport? transport;
 }

@@ -1,0 +1,3 @@
+dependency_overrides:
+  tasalio_flutter:
+    path: ..

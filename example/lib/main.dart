@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
+import 'package:tasalio_http/tasalio_http.dart';
 
 /// Run with `flutter run --dart-define=TASALIO_KEY=tsl_pk_...`; add `--dart-define=TASALIO_HOST=...` for a local ingest
 /// and `--dart-define=API_URL=...` for your own API, which then receives `traceparent` and `baggage`.

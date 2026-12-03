@@ -4,8 +4,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:tasalio_flutter/src/data.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
@@ -31,14 +29,14 @@ class Ingest {
   final reports = <Map>[];
   var unreachable = false;
 
-  late final client = MockClient((req) async {
-    if (req.url.path == '/v1/config') {
-      return http.Response(jsonEncode(config ?? {}), configStatus);
+  Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
+    if (url.path == '/v1/config') {
+      return (status: configStatus, headers: <String, String>{}, body: jsonEncode(config ?? {}));
     }
     if (unreachable) await Completer<void>().future;
-    final raw = req.headers['content-encoding'] == 'gzip' ? gzip.decode(req.bodyBytes) : req.bodyBytes;
+    final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
     final json = jsonDecode(utf8.decode(raw)) as Map;
-    final path = req.url.path;
+    final path = url.path;
     requests.add((path: path, json: json));
     void push(String kind, Object? list) => wire.addAll([for (final v in (list as List? ?? const [])) Wire(path, kind, v as Map)]);
     if (path == '/v1/batch') {
@@ -50,9 +48,9 @@ class Ingest {
     }
     final i = respond.indexWhere((r) => r['endpoint'] == null || r['endpoint'] == path);
     final r = i >= 0 ? respond.removeAt(i) as Map : {'status': 202, 'body': {'received': 1, 'rejected': 0, 'errors': []}};
-    final headers = {for (final MapEntry(:key, :value) in ((r['headers'] as Map?) ?? const {}).entries) '$key'.toLowerCase(): '$value'};
-    return http.Response(r['body'] == null ? '' : jsonEncode(r['body']), r['status'] as int, headers: headers);
-  });
+    final answer = {for (final MapEntry(:key, :value) in ((r['headers'] as Map?) ?? const {}).entries) '$key'.toLowerCase(): '$value'};
+    return (status: r['status'] as int, headers: answer, body: r['body'] == null ? '' : jsonEncode(r['body']));
+  }
 
   int count(String endpoint) => requests.where((r) {
         if (r.path != endpoint) return false;
@@ -211,7 +209,7 @@ TasalioOptions options(Map o, Ingest ingest, List<String> logged) {
     key: o.containsKey('key') ? o['key'] as String? : 'tsl_pk_test',
     host: 'https://ingest.test',
     enabled: o['enabled'] as bool? ?? true,
-    transport: o['transport'] == 'throws' ? MockClient((_) => throw StateError('transport')) : ingest.client,
+    transport: o['transport'] == 'throws' ? (_, _, _, _) => throw StateError('transport') : ingest.client,
     logger: o['logger'] == 'throws' ? (_, _) => throw StateError('logger') : (level, _) => logged.add(level),
     consent: TasalioConsent.values.byName(o['consent'] as String? ?? 'granted'),
     cookielessMode: const {'always': TasalioCookieless.always, 'never': TasalioCookieless.never}[o['cookielessMode']] ?? TasalioCookieless.onReject,

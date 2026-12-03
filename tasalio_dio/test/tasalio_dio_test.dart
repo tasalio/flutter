@@ -3,8 +3,6 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:tasalio_dio/tasalio_dio.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
@@ -29,13 +27,14 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('tasalio');
     Tasalio.storageDirectory = () async => dir.path;
     final sent = <Map>[];
-    final ingest = MockClient((req) async {
-      if (req.url.path != '/v1/config') {
-        final raw = req.headers['content-encoding'] == 'gzip' ? gzip.decode(req.bodyBytes) : req.bodyBytes;
+    Future<TasalioReply> ingest(String method, Uri url, Map<String, String> headers, List<int> body) async {
+      if (url.path != '/v1/config') {
+        final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
         sent.addAll(((jsonDecode(utf8.decode(raw)) as Map)['errors'] as List? ?? const []).cast<Map>());
       }
-      return http.Response('{}', 202);
-    });
+      return (status: 202, headers: <String, String>{}, body: '{}');
+    }
+
     await Tasalio.init(
       options: TasalioOptions(key: 'tsl_pk_test', host: 'https://ingest.test', transport: ingest, defaultIntegrations: false, tracePropagationTargets: ['api.shop.test']),
     ).ready;

@@ -97,8 +97,8 @@ Tasalio.captureException(error, stackTrace: stack);
 - **Lifecycle:** `$app_open` (with `$from_background`) and `$app_background`. Going to the background saves and sends the queue.
 - **Offline:** records wait in `tasalio.json` in the app support folder (`tsl_q`) until a send works, across restarts, for up to 7 days.
 - **Identity:** `tsl_did`, `tsl_ses`, `tsl_uid`, `tsl_props` and `tsl_consent`, in the same file.
-- **Device:** OS, OS version, model, screen, locale from `dart:io` and the engine, app version and build from `package_info_plus`.
-- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. Use `TasalioHttpClient()` for `package:http`, or `TasalioDioInterceptor()` from `tasalio_dio` for dio.
+- **Device:** OS, OS version, model, screen and locale from `dart:io` and the engine.
+- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. Use `TasalioHttpClient()` from `tasalio_http` for `package:http`, or `TasalioDioInterceptor()` from `tasalio_dio` for dio.
 
 ```dart
 Tasalio.init(
@@ -112,7 +112,7 @@ final client = TasalioHttpClient();
 
 Every option is on `TasalioOptions`. These can also come from `--dart-define`: `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENVIRONMENT`, `TASALIO_RELEASE`, `TASALIO_ENABLED`, `TASALIO_DEBUG`.
 
-- `release`: defaults to `TASALIO_RELEASE`, else `<version>+<build number>` from pubspec.
+- `release`: defaults to `TASALIO_RELEASE`, set at build time: `flutter build apk --dart-define=TASALIO_RELEASE=$(npx @tasalio/cli release)` gives the same name the CLI and your backend use. Without one, errors carry no release.
 - `errors`, `events`, `errorSampleRate`, `eventSampleRate`, `tracesSampleRate`.
 - `beforeSend`, `beforeTrack`, `beforeBreadcrumb`: change a record or return `null` to drop it.
 - `redactedKeys` adds to the keys always sent as `[Filtered]` (password, token, cookie and the like). `ignoreErrors` drops errors whose message matches.
