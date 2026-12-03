@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
+  "spec": "1.0.0",
+  "lib": "tasalio-flutter",
+  "runtimes": [
+    "mobile"
+  ],
+  "capabilities": [
+    "common",
+    "browser",
+    "consent",
+    "config"
+  ],
+  "skipped": {
+    "granted consent writes the fixed identity cookies": "A mobile app has no cookies; identity reaches the app's API in baggage instead",
+    "V8 / Chrome": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "V8 with async and constructor frames": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "Firefox / Gecko": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "Safari / WebKit keeps its special frame names": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "node_modules is not the customer's code": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "extension frames are not in-app": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "native and anonymous frames carry no location and are dropped": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "an empty stack yields no frames rather than a fabricated one": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "a header line alone is not a frame": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "Node with async frames, a file URL and the async separator": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "a webpack (error: …) wrapper is unwrapped": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "a recursion is collapsed to one copy of its cycle": "JavaScript engine stack strings; Dart VM stacks are parsed and tested in test/sdk_test.dart",
+    "options that are not options": "Dart checks types at compile time: TasalioOptions is a typed class, so it cannot be null or hold a null in a List<String> or List<Pattern>",
+    "propagateIdentity holding a null does not reach the host's requests": "A browser option; Flutter has none",
+    "denyUrls holding a null does not reach the host's requests": "A browser option; Flutter has none",
+    "ignoreErrors holding a null does not reach the host's requests": "Dart checks types at compile time: TasalioOptions is a typed class, so it cannot be null or hold a null in a List<String> or List<Pattern>",
+    "redactedKeys holding a null does not reach the host's requests": "Dart checks types at compile time: TasalioOptions is a typed class, so it cannot be null or hold a null in a List<String> or List<Pattern>",
+    "host functions behind the SDK's wrappers keep their behaviour": "fetch, XHR, console and history are JavaScript globals; test/sdk_test.dart checks the Dart ones: TasalioHttpClient, FlutterError.onError and PlatformDispatcher.onError",
+    "globals that cannot be patched": "Dart has no frozen globals: FlutterError.onError and PlatformDispatcher.onError are plain setters"
+  }
+}
