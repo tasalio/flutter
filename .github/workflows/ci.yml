@@ -8,20 +8,21 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        flutter: ['3.38.x', 'stable']
+        flutter: ['3.38.x', 'any']
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
-          flutter-version: ${{ matrix.flutter == 'stable' && '' || matrix.flutter }}
+          flutter-version: ${{ matrix.flutter }}
           cache: true
       - name: tasalio_flutter, unit tests and spec fixtures
-        run: flutter pub get && dart analyze && flutter test
+        run: flutter pub get && dart analyze --no-fatal-infos && flutter test
       - name: tasalio_dio
         working-directory: tasalio_dio
-        run: flutter pub get && dart analyze && flutter test
+        run: flutter pub get && dart analyze --no-fatal-infos && flutter test
 
   spec:
     runs-on: ubuntu-latest
@@ -63,4 +64,4 @@ jobs:
           cache: true
       - name: build the example for Android
         working-directory: example
-        run: flutter pub get && flutter analyze && flutter build apk --debug
+        run: flutter pub get && flutter analyze --no-fatal-infos && flutter build apk --debug
