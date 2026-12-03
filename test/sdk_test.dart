@@ -167,6 +167,18 @@ void main() {
     expect(seen, same(Zone.current));
   });
 
+  test('init right after an unfinished close takes over the storage', () async {
+    await Tasalio.init(options: options(Ingest())).ready;
+    Tasalio.track('first');
+    final closing = Tasalio.close();
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest)).ready;
+    await closing;
+    Tasalio.track('second');
+    await Tasalio.client!.save();
+    expect(Directory('${dir.path}/tasalio_queue').listSync().map((f) => f.path.split('.').last), contains('event'));
+  });
+
   test('a second engine on the same folder reads identity but writes nothing, until the first lets go', () async {
     final log = Log((_, _) {}, false);
     final first = await Store.open(() async => dir.path, log);

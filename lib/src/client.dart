@@ -115,7 +115,7 @@ class TasalioScope {
 /// One app's client: identity, consent and the unsent queue kept in a file in the app's support folder,
 /// read once at start; calls made before that run as soon as it is read. Nothing here throws into the app.
 class TasalioClient {
-  TasalioClient._(this._o) {
+  TasalioClient._(this._o, [this._previous]) {
     _log = Log(_o.logger ?? defaultLogger, _o.debug);
     _redact = _o.redactedKeys;
     _errorRate = _rate(_o.errorSampleRate, 'errorSampleRate');
@@ -144,6 +144,9 @@ class TasalioClient {
   }
 
   final TasalioOptions _o;
+
+  /// The client this one replaces, still closing: its storage is let go before this one reads it.
+  final Future<bool>? _previous;
   late final Log _log;
   late final _net = _o.transport != null ? (send: _o.transport!, close: () {}) : transport(_o.requestTimeoutMs);
   late final List<String> _redact;
@@ -188,6 +191,7 @@ class TasalioClient {
 
   /// Each step stands alone: one that fails costs its own part and never the error handlers.
   Future<void> _start() async {
+    await _previous;
     if (_o.persistence == TasalioPersistence.storage) {
       try {
         final store = _store = await Store.open(Tasalio.storageDirectory, _log);
@@ -930,7 +934,7 @@ abstract final class Tasalio {
       } catch (_) {
         // no binding: platform channels may be missing, which costs context, not errors
       }
-      return _client = TasalioClient._(options);
+      return _client = TasalioClient._(options, existing?._closing);
     }
 
     if (appRunner == null) return start();
