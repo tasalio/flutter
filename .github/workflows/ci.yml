@@ -1,0 +1,66 @@
+name: ci
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        flutter: ['3.38.x', 'stable']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.flutter == 'stable' && '' || matrix.flutter }}
+          cache: true
+      - name: tasalio_flutter, unit tests and spec fixtures
+        run: flutter pub get && dart analyze && flutter test
+      - name: tasalio_dio
+        working-directory: tasalio_dio
+        run: flutter pub get && dart analyze && flutter test
+
+  spec:
+    runs-on: ubuntu-latest
+    env:
+      APP_ID: ${{ secrets.TASALIO_CI_APP_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: env.APP_ID == ''
+        run: echo "::warning::TASALIO_CI_APP_ID and TASALIO_CI_APP_KEY are not set, so the spec copy is not checked. Add the CI GitHub App's id and key."
+      - uses: actions/create-github-app-token@v3
+        if: env.APP_ID != ''
+        id: token
+        with:
+          app-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          owner: tasalio
+          repositories: spec
+          permission-contents: read
+      - uses: actions/checkout@v5
+        if: env.APP_ID != ''
+        with:
+          repository: tasalio/spec
+          token: ${{ steps.token.outputs.token }}
+          path: .spec
+      - if: env.APP_ID != ''
+        run: .spec/bin/sync --check .
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          cache: true
+      - name: build the example for Android
+        working-directory: example
+        run: flutter pub get && flutter analyze && flutter build apk --debug
