@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 
 typedef Props = Map<String, Object?>;
 
-// Mirrors spec/contracts; test/contracts_test.dart keeps them equal.
+// Mirrors spec/contracts; test/sdk_test.dart keeps them equal.
 const maxBatchItems = 1000;
 const maxErrorItems = 50;
 const maxBodyBytes = 5242880;

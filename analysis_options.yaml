@@ -4,4 +4,4 @@ formatter:
   page_width: 160
 
 analyzer:
-  exclude: [example/build/**, tasalio_dio/**]
+  exclude: [example/**, tasalio_dio/**]

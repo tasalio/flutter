@@ -1,0 +1,20 @@
+name: tasalio_example
+description: Tasalio in a small Flutter app. Every button sends something.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.0
+  tasalio_flutter:
+    path: ../
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
