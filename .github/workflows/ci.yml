@@ -10,16 +10,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        flutter: ['3.38.x', 'any']
+        include:
+          - { channel: stable, flutter: '3.38.x' }
+          - { channel: stable, flutter: any }
+          - { channel: beta, flutter: any }
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
-          channel: stable
+          channel: ${{ matrix.channel }}
           flutter-version: ${{ matrix.flutter }}
           cache: true
-      - name: tasalio_flutter, unit tests and spec fixtures
+      - name: tasalio_flutter, unit tests, spec fixtures and fault injection
         run: flutter pub get && dart analyze && flutter test
+      - name: overhead
+        run: flutter test test/overhead_benchmark.dart
       - name: tasalio_dio
         working-directory: tasalio_dio
         run: flutter pub get && dart analyze && flutter test
@@ -68,3 +73,21 @@ jobs:
       - name: build the example for Android
         working-directory: example
         run: flutter pub get && flutter analyze --no-fatal-infos && flutter build apk --debug
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          cache: true
+      - name: sampling and requests in Chrome, compiled to JavaScript and to WebAssembly
+        run: |
+          flutter pub get
+          cases=$(jq -c .cases spec/fixtures/sampling.json | base64 -w0)
+          flutter test --platform chrome --dart-define=SAMPLING=$cases test/web_test.dart
+          flutter test --platform chrome --wasm --dart-define=SAMPLING=$cases test/web_test.dart
+      - name: build the example for the web, and for WebAssembly
+        working-directory: example
+        run: flutter pub get && flutter build web && flutter build web --wasm
