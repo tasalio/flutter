@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpDate;
 import 'dart:math';
 
 import 'data.dart';
@@ -46,11 +45,11 @@ int retryAfter(String? header, [DateTime? at]) {
   if (header == null || header.trim().isEmpty) return 0;
   final n = num.tryParse(header.trim());
   if (n != null) return max(0, n.ceil());
-  try {
-    return max(0, (HttpDate.parse(header).difference(at ?? DateTime.now()).inMilliseconds / 1000).ceil());
-  } catch (_) {
-    return 0;
-  }
+  final m = RegExp(r'(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d\d):(\d\d):(\d\d) GMT').firstMatch(header);
+  if (m == null) return 0;
+  final p = [for (final i in [3, 1, 4, 5, 6]) int.parse(m[i]!)];
+  final t = DateTime.utc(p[0], 'JanFebMarAprMayJunJulAugSepOctNovDec'.indexOf(m[2]!) ~/ 3 + 1, p[1], p[2], p[3], p[4]);
+  return max(0, (t.difference(at ?? DateTime.now()).inMilliseconds / 1000).ceil());
 }
 
 class Entry {
@@ -59,6 +58,9 @@ class Entry {
   final String s;
   final int n;
   int tries = 0;
+
+  /// Where the record is stored, when it is.
+  String? file;
 }
 
 class Route {
@@ -75,11 +77,13 @@ const _evict = ['event', 'identify', 'error'];
 
 /// The two ingest queues, holds, retries and the client report (spec sections 15, 16 and 20).
 class Dispatcher {
-  Dispatcher({required this.send, required this.log, required this.maxQueueSize, required this.changed});
+  Dispatcher({required this.send, required this.log, required this.maxQueueSize, required this.maxBytes, required this.added, required this.removed});
   final Send send;
   final Log log;
   final int maxQueueSize;
-  final void Function() changed;
+  final int maxBytes;
+  final void Function(Entry) added;
+  final void Function(List<Entry>) removed;
 
   /// Body-level `context` for both endpoints, as JSON.
   String context = '{}';
@@ -87,6 +91,9 @@ class Dispatcher {
   final _counts = <String, int>{};
   final _until = <String, int>{};
   final _strikes = <String, int>{};
+
+  /// Holds the server asked for (429), which coming back to the foreground does not lift.
+  final _firm = <String, int>{};
   final inflight = <Entry>{};
   Future<bool>? _chain;
   Timer? _wake;
@@ -95,15 +102,19 @@ class Dispatcher {
   var _gzip = true;
   var _billingSaid = false;
   var stopped = false;
+  var bytes = 0;
 
   Route route(String c) => routes.firstWhere((r) => r.cats.contains(c));
 
   int get size => routes.fold(0, (n, r) => n + r.q.length);
 
-  bool push(String c, String s) {
+  bool push(String c, String s, [String? file]) {
     if (stopped) return false;
-    route(c).q.add(Entry(c, s));
-    while (size > maxQueueSize) {
+    final e = Entry(c, s)..file = file;
+    route(c).q.add(e);
+    bytes += e.n;
+    if (file == null) added(e);
+    while (size > maxQueueSize || bytes > maxBytes) {
       Entry? victim;
       for (final cat in _evict) {
         victim = route(cat).q.where((e) => e.c == cat && !inflight.contains(e)).firstOrNull;
@@ -113,7 +124,6 @@ class Dispatcher {
       remove([victim]);
       count('queue_overflow', victim.c);
     }
-    changed();
     return true;
   }
 
@@ -127,11 +137,14 @@ class Dispatcher {
 
   void remove(Iterable<Entry> entries) {
     final gone = entries.toSet();
+    final out = <Entry>[];
     for (final r in routes) {
+      out.addAll(r.q.where(gone.contains));
       r.q = r.q.where((e) => !gone.contains(e)).toList();
     }
+    bytes -= out.fold(0, (n, e) => n + e.n);
     inflight.removeAll(gone);
-    changed();
+    if (out.isNotEmpty) removed(out);
   }
 
   bool isHeld(List<String> cats) => cats.any((c) => (_until[c] ?? 0) > nowMs());
@@ -158,12 +171,14 @@ class Dispatcher {
     for (final c in cats) {
       _until.remove(c);
       _strikes.remove(c);
+      _firm.remove(c);
     }
   }
 
-  /// Back in the foreground: what waited on the network is tried at once.
+  /// Back in the foreground: what waited on the network is tried at once; what the server held stays held (spec section 15.1).
   void online() {
-    _until.clear();
+    final t = nowMs();
+    _until.removeWhere((c, _) => (_firm[c] ?? 0) <= t);
     _strikes.clear();
     schedule(0);
   }
@@ -256,7 +271,7 @@ class Dispatcher {
     final b = StringBuffer(r.path == '/v1/errors'
         ? '{"errors":[${entries.map((e) => e.s).join(',')}]'
         : '{"batch":[${entries.where((e) => e.c == 'event').map((e) => e.s).join(',')}],"identify":[${entries.where((e) => e.c == 'identify').map((e) => e.s).join(',')}]');
-    b.write(',"context":$context');
+    b.write(',"context":$context,"sent_at":"${iso()}"');
     if (r.path != '/v1/batch' || _counts.isEmpty) return (body: '$b}', taken: null);
     final taken = Map.of(_counts);
     final discarded = [
@@ -313,6 +328,9 @@ class Dispatcher {
         if (d.action == 'hold') {
           final cats = held(r.cats, d.categories);
           _hold(cats, d.wait, false);
+          for (final c in cats) {
+            _firm[c] = _until[c]!;
+          }
           if (d.billing && !_billingSaid) {
             _billingSaid = true;
             log.error('the monthly cap was reached (${d.code}); sending pauses and is retried at most every six hours');
@@ -358,25 +376,17 @@ class Dispatcher {
     ];
   }
 
-  /// The unsent queue as stored text, or '' when there is none (spec section 16.1).
-  String saved() {
-    final q = [for (final r in routes) for (final e in r.q) [e.c, e.s]];
-    return q.isEmpty ? '' : jsonEncode({'t': nowMs(), 'q': q});
-  }
-
-  /// Queues what an earlier launch left, within the server's 7-day window, with its own ids and timestamps.
-  void adopt(String? text) {
-    try {
-      final q = (jsonDecode(text ?? 'null') as Map?)?['q'] as List? ?? const [];
-      final oldest = DateTime.now().subtract(maxAge);
-      for (final item in q) {
-        final [String c, String s] = item as List;
-        final t = DateTime.tryParse(RegExp(r'"timestamp":"([^"]+)"').firstMatch(s)?[1] ?? '');
-        if (t == null || t.isAfter(oldest)) push(c, s);
-      }
-    } catch (_) {
-      // an unreadable queue is dropped
+  /// Queues what an earlier launch stored, within the server's 7-day window, with its own ids and timestamps.
+  /// A record cut short by a crash mid-write is dropped.
+  void adopt(List<(String, String, String)> stored) {
+    final oldest = DateTime.now().subtract(maxAge);
+    final stale = <Entry>[];
+    for (final (file, c, s) in stored) {
+      final t = DateTime.tryParse(RegExp(r'"timestamp":"([^"]+)"').firstMatch(s)?[1] ?? '');
+      final whole = s.startsWith('{') && s.endsWith('}') && routes.any((r) => r.cats.contains(c));
+      whole && t != null && t.isAfter(oldest) ? push(c, s, file) : stale.add(Entry(c, s)..file = file);
     }
+    if (stale.isNotEmpty) removed(stale);
     if (size > 0) schedule(0);
   }
 }

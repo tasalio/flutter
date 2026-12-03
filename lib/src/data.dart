@@ -16,6 +16,7 @@ const maxMessage = 8192;
 const maxType = 256;
 const maxStackRaw = 16384;
 const maxFrames = 50;
+const maxExceptions = 5;
 const maxFrameString = 512;
 const maxBreadcrumbs = 50;
 const maxTags = 32;
@@ -117,13 +118,24 @@ String cut(String s, int max) {
   return out.toString();
 }
 
-/// FNV-1a, 32-bit, over UTF-8 bytes, as a number in [0, 1] (spec section 18).
+/// FNV-1a, 32-bit, over UTF-8 bytes, as a number in [0, 1] (spec section 18). The prime is 2^24 + 0x193, multiplied
+/// in two parts so no product passes 2^53, where JavaScript numbers lose bits.
 double fnv(String unit) {
   var h = 0x811c9dc5;
   for (final b in utf8.encode(unit)) {
-    h = ((h ^ b) * 0x01000193) & 0xffffffff;
+    h ^= b;
+    h = (h * 0x193 + (h & 0xff) * 0x1000000) % 0x100000000;
   }
   return h / 0xffffffff;
+}
+
+/// OpenTelemetry's rejection threshold, `(1 - rate) * 2^56` in 14 hex digits without trailing zeros, computed
+/// in two 28-bit halves so JavaScript numbers keep every bit.
+String threshold(double rate) {
+  final t = ((2 - rate) - 1) * 0x10000000;
+  final hi = t.floor();
+  final lo = ((t - hi) * 0x10000000).floor();
+  return '${hi.toRadixString(16).padLeft(7, '0')}${lo.toRadixString(16).padLeft(7, '0')}'.replaceFirst(RegExp(r'0+$'), '');
 }
 
 bool sampled(double rate, [String? unit]) => rate >= 1 || (rate > 0 && (unit == null ? _random.nextDouble() : fnv(unit)) < rate);

@@ -121,7 +121,8 @@ void check(Map ex, Ingest ingest, List<String> logged, Directory dir) {
   }
   final file = File('${dir.path}/tasalio.json');
   final stored = file.existsSync() ? (jsonDecode(file.readAsStringSync()) as Map).keys.toList() : const [];
-  if (ex['storage'] == 'empty') expect(stored, isEmpty, reason: 'storage empty');
+  final queue = Directory('${dir.path}/tasalio_queue');
+  if (ex['storage'] == 'empty') expect([...stored, if (queue.existsSync()) ...queue.listSync()], isEmpty, reason: 'storage empty');
   if (ex['storage'] is List) expect(stored.where((k) => !(ex['storage'] as List).contains(k)), isEmpty, reason: 'storage holds only the listed keys');
 }
 

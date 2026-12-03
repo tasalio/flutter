@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasalio_flutter/src/data.dart' hide matches;
+import 'package:tasalio_flutter/src/io.dart';
+import 'package:tasalio_flutter/src/queue.dart';
 import 'package:tasalio_flutter/src/stack.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
@@ -15,9 +19,10 @@ class Ingest {
   final sent = <Map>[];
   var offline = false;
   final agents = <String, String?>{};
+  var config = '{}';
   Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
     agents[url.path] = headers['User-Agent'];
-    if (url.path == '/v1/config') return (status: 200, headers: <String, String>{}, body: '{}');
+    if (url.path == '/v1/config') return (status: 200, headers: <String, String>{}, body: config);
     if (offline) throw const SocketException('Network is unreachable');
     final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
     final json = jsonDecode(utf8.decode(raw)) as Map;
@@ -31,8 +36,9 @@ class Ingest {
   List<Map> get errors => sent.where((e) => e.containsKey('exceptions')).toList();
 }
 
-TasalioOptions options(Ingest ingest, {bool defaults = false, List<Pattern> targets = const []}) => TasalioOptions(
+TasalioOptions options(Ingest ingest, {bool defaults = false, List<Pattern> targets = const [], double? eventSampleRate}) => TasalioOptions(
       key: 'tsl_pk_test',
+      eventSampleRate: eventSampleRate,
       host: 'https://ingest.test',
       transport: ingest.client,
       defaultIntegrations: defaults,
@@ -57,28 +63,181 @@ void main() {
     expect(iso(DateTime.utc(2026, 12, 3)), '2026-12-03T00:00:00.000Z');
   });
 
-  test('Dart VM stacks become frames: crash last, 0-based columns, the app in-app', () {
+  const none = (include: <String>{}, exclude: <String>{});
+
+  test('Dart VM stacks become frames: crash last, 0-based columns, every package but Flutter\'s and the excluded in-app', () {
     const stack = '#0      Cart.total (package:shop/cart.dart:12:7)\n'
         '#1      _rootRun (dart:async/zone.dart:1399:13)\n'
         '<asynchronous suspension>\n'
         '#2      Client.send (package:http/src/client.dart:40)\n'
-        '#3      main (file:///app/lib/main.dart:3:1)\n';
-    expect(parseStack(stack, {'shop'}), [
-      {'file': 'file:///app/lib/main.dart', 'line': 3, 'col': 0, 'function': 'main', 'in_app': true},
+        '#3      State.build (package:flutter/src/widgets/framework.dart:5:2)\n'
+        '#4      main (file:///Users/me/app/lib/main.dart:3:1)\n';
+    expect(parseStack(stack, (include: {}, exclude: {'http'})).frames, [
+      {'file': 'main.dart', 'line': 3, 'col': 0, 'function': 'main', 'in_app': true},
+      {'file': 'package:flutter/src/widgets/framework.dart', 'line': 5, 'col': 1, 'function': 'State.build', 'in_app': false, 'package': 'flutter'},
       {'file': 'package:http/src/client.dart', 'line': 40, 'function': 'Client.send', 'in_app': false, 'package': 'http'},
       {'file': 'dart:async/zone.dart', 'line': 1399, 'col': 12, 'function': '_rootRun', 'in_app': false},
       {'file': 'package:shop/cart.dart', 'line': 12, 'col': 6, 'function': 'Cart.total', 'in_app': true, 'package': 'shop'},
     ]);
+    expect(parseStack(stack, (include: {'http'}, exclude: {'http'})).frames[2]['in_app'], true);
+  });
+
+  test('a --split-debug-info stack keeps its addresses, build id and image, and the raw text', () {
+    const stack = '*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n'
+        'pid: 1234, tid: 1250, name 1.ui\n'
+        'os: android arch: arm64 comp: yes sim: no\n'
+        "build_id: 'bca64abfdfcc84d231bb8f1ccdbfbd8d'\n"
+        'isolate_dso_base: 7b25d23000, vm_dso_base: 7b25d23000\n'
+        'isolate_instructions: 7b25e0d000, vm_instructions: 7b25e0a000\n'
+        '    #00 abs 0000007b25f3c8f3 virt 00000000002198f3 _kDartIsolateSnapshotInstructions+0x12f8f3\n'
+        '    #01 abs 0000007b25e0b2a1 _kDartVmSnapshotInstructions+0x12a1\n';
+    final e = exceptionsOf(StateError('x'), StackTrace.fromString(stack), none);
+    expect(e.exceptions.single['stack'], [
+      {'file': '', 'line': 0, 'function': '_kDartVmSnapshotInstructions+0x12a1', 'in_app': false, 'instruction_addr': '0x0000007b25e0b2a1', 'debug_id': 'bca64abfdfcc84d231bb8f1ccdbfbd8d'},
+      {'file': '', 'line': 0, 'function': '_kDartIsolateSnapshotInstructions+0x12f8f3', 'in_app': true, 'instruction_addr': '0x0000007b25f3c8f3', 'debug_id': 'bca64abfdfcc84d231bb8f1ccdbfbd8d'},
+    ]);
+    expect(e.exceptions.single['stack_raw'], stack);
+    expect(e.image, {'type': 'elf', 'code_id': 'bca64abfdfcc84d231bb8f1ccdbfbd8d', 'image_addr': '0x7b25d23000', 'arch': 'arm64'});
   });
 
   test('exceptions keep their type and message; an unparsable stack is sent raw', () {
-    final e = exceptionOf(Exception('card declined'), StackTrace.fromString('*** obfuscated ***'), const {});
-    expect(e.exception, {'type': 'Exception', 'value': 'card declined', 'stack': <Props>[], 'stack_raw': '*** obfuscated ***'});
+    final e = exceptionsOf(Exception('card declined'), StackTrace.fromString('*** obfuscated ***'), none);
+    expect(e.exceptions, [{'type': 'Exception', 'value': 'card declined', 'stack': <Props>[], 'stack_raw': '*** obfuscated ***'}]);
     expect(e.synthetic, false);
-    expect(exceptionOf(StateError('bad'), StackTrace.empty, const {}).exception['type'], 'StateError');
-    final thrown = exceptionOf({'code': 'PAYMENT_FAILED'}, null, const {});
-    expect(thrown.exception['value'], 'Rejected with a non-Error value: {code: PAYMENT_FAILED}');
+    expect(exceptionsOf(StateError('bad'), StackTrace.empty, none).exceptions.single['type'], 'StateError');
+    final thrown = exceptionsOf({'code': 'PAYMENT_FAILED'}, null, none);
+    expect(thrown.exceptions.single['value'], 'Rejected with a non-Error value: {code: PAYMENT_FAILED}');
     expect(thrown.synthetic, true);
+  });
+
+  test('the cause chain follows the thrown error: AsyncError unwrapped, each ParallelWaitError failure, a cause getter', () {
+    final s = StackTrace.fromString('#0      f (package:shop/a.dart:1:1)');
+    final wrapped = Wrapped(StateError('db down'));
+    expect([for (final e in exceptionsOf(AsyncError(wrapped, s), null, none).exceptions) e['value']], ['request failed', 'db down']);
+    final group = ParallelWaitError<List<int?>, List<AsyncError?>>([1, null, null], [null, AsyncError(StateError('a'), s), AsyncError(wrapped, s)]);
+    expect([for (final e in exceptionsOf(group, s, none).exceptions) e['value']].skip(1), ['a', 'request failed', 'db down']);
+    final loop = Wrapped(null)..cause = Wrapped(null);
+    (loop.cause as Wrapped).cause = loop;
+    expect(exceptionsOf(loop, s, none).exceptions, hasLength(maxExceptions));
+  });
+
+  test('the trace threshold is the 56-bit formula, computed in halves JavaScript numbers can hold', () {
+    final r = Random(1);
+    for (var i = 0; i < 2000; i++) {
+      final rate = r.nextDouble();
+      expect(threshold(rate), ((2 - rate) * pow(2, 56)).toInt().toRadixString(16).substring(1).replaceFirst(RegExp(r'0+$'), ''));
+    }
+    expect(threshold(0.25), 'c');
+  });
+
+  test('the error handlers are in before storage is read; an error then is sent once it is', () async {
+    final ingest = Ingest();
+    final storage = Completer<String>();
+    Tasalio.storageDirectory = () => storage.future;
+    final original = FlutterError.onError;
+    void previous(FlutterErrorDetails _) {}
+    FlutterError.onError = previous;
+    try {
+      final c = Tasalio.init(options: options(ingest, defaults: true));
+      expect(FlutterError.onError, isNot(previous));
+      FlutterError.onError!(FlutterErrorDetails(exception: StateError('first frame')));
+      storage.complete(dir.path);
+      await c.ready;
+      await Tasalio.flush();
+      expect(ingest.errors.single['exceptions'][0]['value'], 'first frame');
+    } finally {
+      await Tasalio.close(0);
+      FlutterError.onError = original;
+    }
+  });
+
+  test('storage that fails costs persistence, never capture', () async {
+    final ingest = Ingest();
+    Tasalio.storageDirectory = () async => throw const FileSystemException('read-only');
+    await Tasalio.init(options: options(ingest)).ready;
+    Tasalio.captureMessage('still here');
+    Tasalio.track('still_here');
+    expect(await Tasalio.flush(), true);
+    expect(ingest.sent, hasLength(2));
+  });
+
+  test('appRunner runs in the caller\'s zone, so a binding made before init is no zone mismatch', () {
+    Zone? seen;
+    Tasalio.init(options: options(Ingest()), appRunner: () => seen = Zone.current);
+    expect(seen, same(Zone.current));
+  });
+
+  test('a second engine on the same folder reads identity but writes nothing, until the first lets go', () async {
+    final log = Log((_, _) {}, false);
+    final first = await Store.open(() async => dir.path, log);
+    final second = await Store.open(() async => dir.path, log);
+    expect([first.writable, second.writable], [true, false]);
+    expect(second.add('event', '{}'), isNull);
+    await second.close();
+    await first.close();
+    final third = await Store.open(() async => dir.path, log);
+    expect(third.writable, true);
+    await third.close();
+  });
+
+  test('storage that cannot be read is never written over', () async {
+    Directory('${dir.path}/tasalio.json').createSync();
+    final store = await Store.open(() async => dir.path, Log((_, _) {}, false));
+    expect(store.writable, false);
+    await store.close();
+  });
+
+  test('a record cut short by a crash is dropped and the rest is sent', () async {
+    final q = Directory('${dir.path}/tasalio_queue')..createSync();
+    final event = '{"name":"kept","event_id":"0b1c4a52-7f0e-4a49-9c43-3f1d9a6e2b10","timestamp":"${iso()}","payload":{},"context":{}}';
+    File('${q.path}/000000000000001-000000.event').writeAsStringSync(event);
+    File('${q.path}/000000000000001-000001.event').writeAsStringSync(event.substring(0, 40));
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest)).ready;
+    expect(await Tasalio.flush(), true);
+    expect([for (final e in ingest.sent) e['name']], ['kept']);
+    await Tasalio.client!.save();
+    expect(q.listSync(), isEmpty);
+  });
+
+  test('back in the foreground, what waited on the network is retried and what the server held stays held', () async {
+    var status = 0;
+    final d = Dispatcher(
+        send: (_, _, _) async => (status: status, body: null, retryAfter: 60, categories: ''),
+        log: Log((_, _) {}, false),
+        maxQueueSize: 10,
+        maxBytes: 1 << 20,
+        added: (_) {},
+        removed: (_) {});
+    d.push('event', '{}');
+    await d.flush();
+    expect(d.isHeld(const ['event']), true);
+    d.online();
+    expect(d.isHeld(const ['event']), false);
+    status = 429;
+    await d.flush();
+    d.online();
+    expect(d.isHeld(const ['event']), true);
+    d.dispose();
+  });
+
+  test('the queue is capped by bytes as well as count, and errors are the last to go', () {
+    final d = Dispatcher(send: (_, _, _) async => noReply, log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 100, added: (_) {}, removed: (_) {});
+    d.push('error', '{"e":"${'x' * 30}"}');
+    for (var i = 0; i < 5; i++) {
+      d.push('event', '{"n":"${'y' * 20}"}');
+    }
+    expect(d.bytes, lessThanOrEqualTo(100));
+    expect(d.route('error').q, hasLength(1));
+    d.dispose();
+  });
+
+  test('remote config lowers a sample rate the code set', () async {
+    final ingest = Ingest()..config = '{"event_sample_rate":0}';
+    await Tasalio.init(options: options(ingest, eventSampleRate: 1)).ready;
+    Tasalio.track('sampled_out');
+    await Tasalio.flush();
+    expect(ingest.sent, isEmpty);
   });
 
   test('the package version is the one the SDK sends', () {
@@ -118,7 +277,7 @@ void main() {
     expect(await Tasalio.flush(), true);
     expect(second.event('made_offline')?['device_id'], device);
     await Tasalio.client!.save();
-    expect((jsonDecode(File('${dir.path}/tasalio.json').readAsStringSync()) as Map).containsKey('tsl_q'), false);
+    expect(Directory('${dir.path}/tasalio_queue').listSync(), isEmpty);
   });
 
   test('trace headers go to tracePropagationTargets only, never to ingest, and keep the request\'s baggage', () async {
@@ -190,14 +349,17 @@ void main() {
     }
   });
 
-  test('lifecycle: \$app_open at start and on return, \$app_background on leaving', () async {
+  test('lifecycle: \$app_open once shown and on return, \$app_background on hidden, which desktop and web report too', () async {
     final ingest = Ingest();
-    await Tasalio.init(options: options(ingest, defaults: true)).ready;
     final binding = TestWidgetsFlutterBinding.instance;
-    for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await Tasalio.init(options: options(ingest, defaults: true)).ready;
+    expect(await Tasalio.flush(), true);
+    expect(ingest.sent, isEmpty, reason: 'an engine that is not shown has not opened the app');
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.resumed, AppLifecycleState.inactive, AppLifecycleState.hidden]) {
       binding.handleAppLifecycleStateChanged(s);
     }
-    for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.resumed]) {
       binding.handleAppLifecycleStateChanged(s);
     }
     await Tasalio.flush();
@@ -218,10 +380,24 @@ void main() {
     observer.didPush(user, home);
     observer.didPush(RawDialogRoute<void>(pageBuilder: (_, _, _) => const SizedBox(), settings: const RouteSettings(name: 'dialog')), user);
     observer.didPop(user, home);
+    observer.didReplace(newRoute: page('/below'), oldRoute: user);
+    final binding = TestWidgetsFlutterBinding.instance;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    observer.didPush(page('/while-away'), home);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    TasalioNavigatorObserver(nameExtractor: (s) => 'named ${s.name}', routeFilter: (_) => true)
+        .didPush(RawDialogRoute<void>(pageBuilder: (_, _, _) => const SizedBox(), settings: const RouteSettings(name: 'dialog')), home);
+    TasalioNavigatorObserver(nameExtractor: (_) => throw StateError('app bug')).didPush(page('/x'), home);
     await Tasalio.flush();
-    expect([for (final e in ingest.sent) e['payload'][r'$screen_name']], ['/', '/users/:id', '/']);
+    expect([for (final e in ingest.sent) e['payload'][r'$screen_name']], ['/', '/users/:id', '/', 'named dialog']);
     expect(ingest.sent[1]['context'][r'$route'], '/users/:id');
   });
+}
+
+class Wrapped implements Exception {
+  Wrapped(this.cause);
+  Object? cause;
+  String get message => 'request failed';
 }
 
 /// flutter_test answers every dart:io request with a 400; this lets one test reach a local server.

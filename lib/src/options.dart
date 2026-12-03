@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import 'client.dart';
 import 'data.dart';
 
@@ -28,7 +30,7 @@ class TasalioOptions {
     this.enabled = const bool.fromEnvironment('TASALIO_ENABLED', defaultValue: true),
     this.debug = const bool.fromEnvironment('TASALIO_DEBUG'),
     this.release,
-    this.environment = const String.fromEnvironment('TASALIO_ENVIRONMENT', defaultValue: 'production'),
+    this.environment = const String.fromEnvironment('TASALIO_ENVIRONMENT', defaultValue: kReleaseMode ? 'production' : 'development'),
     this.errors = true,
     this.events = true,
     this.errorSampleRate,
@@ -49,6 +51,8 @@ class TasalioOptions {
     this.defaultIntegrations = true,
     this.tracePropagationTargets = const [],
     this.inAppPackages = const [],
+    this.inAppExcludes = const [],
+    this.reportSilentFlutterErrors = false,
     this.logger,
     this.persistence = TasalioPersistence.storage,
     this.consent = TasalioConsent.granted,
@@ -70,10 +74,12 @@ class TasalioOptions {
   /// Logs every drop, hold and response. `TASALIO_DEBUG`.
   final bool debug;
 
-  /// Default: `TASALIO_RELEASE`.
+  /// Default: `TASALIO_RELEASE`, else `<version>+<build number>` from the `FLUTTER_BUILD_NAME` and
+  /// `FLUTTER_BUILD_NUMBER` defines (Flutter 3.47 and later), else a Linux bundle's `version.json`, else the CI
+  /// variables of spec section 23 where the app can read them.
   final String? release;
 
-  /// `TASALIO_ENVIRONMENT`.
+  /// `TASALIO_ENVIRONMENT`. Default: `production` in release builds, else `development`.
   final String environment;
   final bool errors;
   final bool events;
@@ -115,8 +121,14 @@ class TasalioOptions {
   /// Hosts (substrings or `RegExp`s of the URL) that receive `traceparent` and `baggage`. None by default.
   final List<Pattern> tracePropagationTargets;
 
-  /// Packages whose frames are the app's own, besides the one that called `init`.
+  /// Packages whose frames are the app's own even when excluded.
   final List<String> inAppPackages;
+
+  /// Packages whose frames are not the app's own. Every package is, except Flutter's and Tasalio's.
+  final List<String> inAppExcludes;
+
+  /// Also report the errors Flutter marks silent, such as image loading failures.
+  final bool reportSilentFlutterErrors;
 
   /// Where the SDK writes its own messages. Default: `debugPrint`.
   final TasalioLogger? logger;

@@ -1,37 +1,62 @@
+import 'dart:async';
 import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'data.dart';
 
 final _frame = RegExp(r'^#\d+\s+(.+?) \((.+?)(?::(\d+))?(?::(\d+))?\)$');
+final _abs = RegExp(r'^#\d+\s+abs ([0-9a-f]+)(?: virt [0-9a-f]+)?\s*(.*)$');
+
+/// Packages that are never the app's own; every other one is, unless listed in `inAppExcludes`.
+const _notApp = {'flutter', 'flutter_test', 'tasalio_flutter', 'tasalio_http', 'tasalio_dio'};
+
+typedef InApp = ({Set<String> include, Set<String> exclude});
 
 String? packageOf(String file) => file.startsWith('package:') ? file.substring(8).split('/').first : null;
 
-/// Dart VM stack text to wire frames: crash last, 0-based columns, `in_app` for the app's own packages
-/// and its `file:` sources (spec section 7.1).
-List<Props> parseStack(String stack, Set<String> app) {
+/// Dart VM stack text to wire frames: crash last, 0-based columns, `in_app` for every package but Flutter's,
+/// the SDK's and the excluded ones (spec section 7.1). A `--split-debug-info` build prints `abs` addresses under
+/// a `build_id` header instead: those become `instruction_addr` frames and an image, as Sentry sends them.
+({List<Props> frames, Props? image}) parseStack(String stack, InApp app) {
   final frames = <Props>[];
+  var native = false;
   for (final line in stack.split('\n')) {
-    final m = _frame.firstMatch(line.trim());
-    if (m == null) continue;
-    final file = m[2]!;
-    final package = packageOf(file);
-    frames.add({
-      'file': cut(file, maxFrameString),
-      'line': int.tryParse(m[3] ?? '') ?? 0,
-      if (m[4] != null) 'col': max(0, int.parse(m[4]!) - 1),
-      'function': cut(m[1]!, maxFrameString),
-      'in_app': package != null ? app.contains(package) : !file.startsWith('dart:') && !file.startsWith('org-dartlang'),
-      'package': ?package,
-    });
+    final text = line.trim();
+    final a = _abs.firstMatch(text);
+    if (a != null) {
+      native = true;
+      frames.add({'file': '', 'line': 0, 'function': cut(a[2]!, maxFrameString), 'in_app': a[2]!.startsWith('_kDartIsolate'), 'instruction_addr': '0x${a[1]}'});
+    } else if (_frame.firstMatch(text) case final m?) {
+      final file = m[2]!;
+      final package = packageOf(file);
+      frames.add({
+        'file': cut(file.startsWith('file:') ? file.substring(file.lastIndexOf('/') + 1) : file, maxFrameString),
+        'line': int.tryParse(m[3] ?? '') ?? 0,
+        if (m[4] != null) 'col': max(0, int.parse(m[4]!) - 1),
+        'function': cut(m[1]!, maxFrameString),
+        'in_app': package != null
+            ? app.include.contains(package) || !(app.exclude.contains(package) || _notApp.contains(package))
+            : !file.startsWith('dart:') && !file.startsWith('org-dartlang'),
+        'package': ?package,
+      });
+    }
     if (frames.length >= maxFrames) break;
   }
-  return frames.reversed.toList();
+  Props? image;
+  if (native) {
+    final id = RegExp(r"build_id: '([0-9a-fA-F]+)'").firstMatch(stack)?[1];
+    final base = RegExp(r'isolate_dso_base: ([0-9a-f]+)').firstMatch(stack)?[1];
+    image = {'type': 'elf', 'code_id': ?id, if (base != null) 'image_addr': '0x$base', 'arch': ?RegExp(r'arch: (\w+)').firstMatch(stack)?[1]};
+    if (id != null) {
+      for (final f in frames) {
+        f['debug_id'] = cut(id, 64);
+      }
+    }
+  }
+  return (frames: frames.reversed.toList(), image: image);
 }
-
-/// The package that called `init`, skipping the SDK's own frames and `dart:` ones: the app.
-String? callerPackage() => parseStack(StackTrace.current.toString(), const {})
-    .reversed
-    .firstWhere((f) => !(f['file'] as String).startsWith('dart:') && f['package'] != 'tasalio_flutter', orElse: () => const {})['package'] as String?;
 
 String _message(Object error) {
   try {
@@ -43,24 +68,84 @@ String _message(Object error) {
   return str(error);
 }
 
-/// The thrown value as the wire's one exception, and whether the SDK made up its stack.
-({Props exception, bool synthetic}) exceptionOf(Object? error, StackTrace? stack, Set<String> app) {
-  final real = error is Error || error is Exception;
-  final type = real ? error.runtimeType.toString().replaceFirst(RegExp(r'^_'), '') : 'Error';
-  final value = error is Object && real ? _message(error) : (error is String ? error : 'Rejected with a non-Error value: ${str(error)}');
-  final trace = stack ?? (error is Error ? error.stackTrace : null);
-  final text = trace?.toString() ?? '';
-  var frames = parseStack(text, app);
-  if (trace == null || trace == StackTrace.empty) {
-    frames = parseStack(StackTrace.current.toString(), app).where((f) => f['in_app'] == true && f['package'] != 'tasalio_flutter').toList();
+/// An obfuscated or minified build renames types, so known ones are named by what they are.
+final _renamed = '$FlutterError' != 'FlutterError';
+final _known = <(bool Function(Object), String)>[
+  ((e) => e is FlutterError, 'FlutterError'),
+  ((e) => e is MissingPluginException, 'MissingPluginException'),
+  ((e) => e is PlatformException, 'PlatformException'),
+  ((e) => e is RangeError, 'RangeError'),
+  ((e) => e is ArgumentError, 'ArgumentError'),
+  ((e) => e is StateError, 'StateError'),
+  ((e) => e is TypeError, 'TypeError'),
+  ((e) => e is FormatException, 'FormatException'),
+  ((e) => e is TimeoutException, 'TimeoutException'),
+  ((e) => e is UnimplementedError, 'UnimplementedError'),
+  ((e) => e is UnsupportedError, 'UnsupportedError'),
+  ((e) => e is NoSuchMethodError, 'NoSuchMethodError'),
+  ((e) => e is ConcurrentModificationError, 'ConcurrentModificationError'),
+  ((e) => e is AssertionError, 'AssertionError'),
+  ((e) => e is StackOverflowError, 'StackOverflowError'),
+  ((e) => e is OutOfMemoryError, 'OutOfMemoryError'),
+];
+
+String _type(Object error) {
+  if (_renamed) {
+    for (final (test, name) in _known) {
+      if (test(error)) return name;
+    }
   }
-  return (
-    exception: {
-      'type': cut(type, maxType),
-      'value': cut(value, maxMessage),
-      'stack': frames,
-      if (frames.isEmpty && text.isNotEmpty) 'stack_raw': cut(text, maxStackRaw),
-    },
-    synthetic: !real && trace == null,
-  );
+  return error.runtimeType.toString().replaceFirst(RegExp(r'^_'), '');
+}
+
+/// What an exception wraps: `cause`, or an `error` getter such as DioException's.
+Object? _causeOf(Object error) {
+  for (final read in [(Object e) => (e as dynamic).cause, (Object e) => (e as dynamic).error]) {
+    try {
+      final c = read(error);
+      if (!identical(c, error) && (c is Error || c is Exception)) return c;
+    } catch (_) {
+      // no such getter
+    }
+  }
+  return null;
+}
+
+/// The thrown value and what it wraps, thrown first (spec section 7.1): an `AsyncError` is unwrapped, a
+/// `ParallelWaitError` is followed by each failure, and a cause getter adds its cause. Also whether the SDK
+/// made up the stack, and the debug image of a `--split-debug-info` build.
+({List<Props> exceptions, bool synthetic, Props? image}) exceptionsOf(Object? error, StackTrace? stack, InApp app) {
+  final out = <Props>[];
+  var synthetic = false;
+  Props? image;
+  void add(Object? error, StackTrace? stack) {
+    if (out.length >= maxExceptions) return;
+    if (error is AsyncError) return add(error.error, stack ?? error.stackTrace);
+    final top = out.isEmpty;
+    final real = error is Error || error is Exception;
+    final trace = stack ?? (error is Error ? error.stackTrace : null);
+    final text = trace?.toString() ?? '';
+    var parsed = parseStack(text, app);
+    if (top && (trace == null || trace == StackTrace.empty)) {
+      parsed = (frames: parseStack(StackTrace.current.toString(), app).frames.where((f) => f['in_app'] == true).toList(), image: null);
+      synthetic = !real && trace == null;
+    }
+    image ??= parsed.image;
+    out.add({
+      'type': cut(real ? _type(error!) : 'Error', maxType),
+      'value': cut(real ? _message(error!) : (error is String ? error : 'Rejected with a non-Error value: ${str(error)}'), maxMessage),
+      'stack': parsed.frames,
+      if ((parsed.frames.isEmpty || parsed.image != null) && text.isNotEmpty) 'stack_raw': cut(text, maxStackRaw),
+    });
+    if (error is ParallelWaitError && error.errors is List) {
+      for (final e in error.errors as List) {
+        if (e != null) add(e, null);
+      }
+    }
+    final cause = real ? _causeOf(error!) : null;
+    if (cause != null) add(cause, null);
+  }
+
+  add(error, stack);
+  return (exceptions: out, synthetic: synthetic, image: image);
 }
