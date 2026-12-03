@@ -1,0 +1,61 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:tasalio_dio/tasalio_dio.dart';
+import 'package:tasalio_flutter/tasalio_flutter.dart';
+
+class Adapter implements HttpClientAdapter {
+  final seen = <RequestOptions>[];
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<List<int>>? requestStream, Future<void>? cancelFuture) async {
+    seen.add(options);
+    return ResponseBody.fromString('{"ok":true}', options.uri.path == '/missing' ? 404 : 200, headers: {
+      'content-type': ['application/json'],
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('trace headers reach your API only, dio behaves as before, and every request leaves a breadcrumb', () async {
+    final dir = Directory.systemTemp.createTempSync('tasalio');
+    Tasalio.storageDirectory = () async => dir.path;
+    final sent = <Map>[];
+    final ingest = MockClient((req) async {
+      if (req.url.path != '/v1/config') {
+        final raw = req.headers['content-encoding'] == 'gzip' ? gzip.decode(req.bodyBytes) : req.bodyBytes;
+        sent.addAll(((jsonDecode(utf8.decode(raw)) as Map)['errors'] as List? ?? const []).cast<Map>());
+      }
+      return http.Response('{}', 202);
+    });
+    await Tasalio.init(
+      options: TasalioOptions(key: 'tsl_pk_test', host: 'https://ingest.test', transport: ingest, defaultIntegrations: false, tracePropagationTargets: ['api.shop.test']),
+    ).ready;
+
+    final adapter = Adapter();
+    final dio = Dio()
+      ..httpClientAdapter = adapter
+      ..interceptors.add(TasalioDioInterceptor());
+    final res = await dio.get<Map<String, dynamic>>('https://api.shop.test/cart?token=1');
+    expect(res.data, {'ok': true});
+    expect(adapter.seen.single.headers['traceparent'], isNotNull);
+    expect(adapter.seen.single.headers['baggage'], contains('tasalio.device_id='));
+    await expectLater(dio.get<void>('https://other.test/missing'), throwsA(isA<DioException>()));
+    expect(adapter.seen.last.headers.containsKey('traceparent'), false);
+
+    Tasalio.captureMessage('after requests');
+    await Tasalio.flush();
+    final crumbs = sent.single['breadcrumbs'] as List;
+    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/cart', 200), ('https://other.test/missing', 404)]);
+    await Tasalio.close(0);
+    dir.deleteSync(recursive: true);
+  });
+}
