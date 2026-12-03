@@ -148,8 +148,11 @@ String _words(String s) {
 /// A key matches an entry when the entry's words appear in it as a run: `user_token`, not `author` (spec section 19).
 bool sensitive(String key, List<String> extra) {
   final k = _words(key);
-  return [...sensitiveKeys, ...extra].any((s) => s.trim().isNotEmpty && k.contains(_words(s)));
+  return [...sensitiveKeys, ...extra].any((s) => s.trim().isNotEmpty && k.contains(_listed[s] ??= _words(s)));
 }
+
+/// The built-in list and `redactedKeys` as words, worked out once.
+final _listed = <String, String>{};
 
 bool matches(List<Pattern> patterns, String value) => patterns.any((p) {
       try {

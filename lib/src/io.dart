@@ -142,6 +142,13 @@ class Store {
   var _chain = Future<void>.value();
   var _seq = 0;
 
+  /// Records not yet on disk and files not yet deleted, written in one pass: a record evicted before
+  /// its pass costs nothing.
+  final _writes = <String, String>{};
+  final _deletes = <String>[];
+  String? _writing;
+  var _busy = false;
+
   static Future<Store> open(Future<String> Function() where, Log log) async {
     final dir = await where().timeout(const Duration(seconds: 5));
     final name = 'tasalio:$dir';
@@ -218,22 +225,48 @@ class Store {
     });
   }
 
-  /// Writes one record; returns its id, or null when this launch does not write.
+  /// Writes one record now; returns its id, or null when this launch does not write.
   String? add(String c, String s) {
     if (!writable) return null;
     final id = '${nowMs().toString().padLeft(15, '0')}-${(_seq++).toString().padLeft(6, '0')}.$c';
-    _run(() => File('$_dir/tasalio_queue/$id').writeAsString(s));
+    _writes[id] = s;
+    _pass();
     return id;
   }
 
   void remove(Iterable<String> ids) {
     if (!writable) return;
-    final gone = ids.toList();
-    if (gone.isNotEmpty) _run(() => Future.wait(gone.map((id) => File('$_dir/tasalio_queue/$id').delete().then((_) {}, onError: (Object _) {}))));
+    for (final id in ids) {
+      if (_writes.remove(id) == null || id == _writing) _deletes.add(id);
+    }
+    _pass();
+  }
+
+  void _pass() {
+    if (_busy) return;
+    _busy = true;
+    _run(() async {
+      try {
+        while (_writes.isNotEmpty || _deletes.isNotEmpty) {
+          if (_writes.isNotEmpty) {
+            final MapEntry(:key, :value) = _writes.entries.first;
+            _writes.remove(_writing = key);
+            await File('$_dir/tasalio_queue/$key').writeAsString(value);
+          } else {
+            await File('$_dir/tasalio_queue/${_deletes.removeLast()}').delete().then((_) {}, onError: (Object _) {});
+          }
+        }
+      } finally {
+        _writing = null;
+        _busy = false;
+      }
+    });
   }
 
   void clear() {
     if (!writable) return;
+    _writes.clear();
+    _deletes.clear();
     _run(() async {
       await for (final f in Directory('$_dir/tasalio_queue').list()) {
         await f.delete();

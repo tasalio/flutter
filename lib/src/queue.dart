@@ -140,7 +140,7 @@ class Dispatcher {
     final out = <Entry>[];
     for (final r in routes) {
       out.addAll(r.q.where(gone.contains));
-      r.q = r.q.where((e) => !gone.contains(e)).toList();
+      r.q.removeWhere(gone.contains);
     }
     bytes -= out.fold(0, (n, e) => n + e.n);
     inflight.removeAll(gone);

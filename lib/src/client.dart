@@ -174,6 +174,9 @@ class TasalioClient {
   final _listeners = <String, List<void Function(Object?)>>{};
   final _watching = <void Function()>{};
 
+  /// An error raised while one is reported, by a hook or a listener, is not reported: it would recurse.
+  var _reporting = false;
+
   /// Completes once storage is read and remote config has answered or failed.
   Future<void> ready = Future.value();
 
@@ -626,7 +629,13 @@ class TasalioClient {
       'context': {..._context(), ...scope._context, ...clean(context, _redact)},
       if (fingerprint != null) 'fingerprint': [for (final p in fingerprint.take(8)) cut(p, 128)],
     };
-    return _submit('error', record, _o.beforeSend, _errorRate) ? record['event_id'] as String : '';
+    if (_reporting) return '';
+    _reporting = true;
+    try {
+      return _submit('error', record, _o.beforeSend, _errorRate) ? record['event_id'] as String : '';
+    } finally {
+      _reporting = false;
+    }
   }
 
   // Default integrations.

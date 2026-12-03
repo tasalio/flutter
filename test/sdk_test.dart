@@ -232,6 +232,26 @@ void main() {
     d.dispose();
   });
 
+  test('an error reported from inside beforeSend does not recurse', () async {
+    final ingest = Ingest();
+    await Tasalio.init(
+      options: TasalioOptions(
+        key: 'tsl_pk_test',
+        host: 'https://ingest.test',
+        transport: ingest.client,
+        defaultIntegrations: false,
+        logger: (_, _) {},
+        beforeSend: (e) {
+          Tasalio.captureException(StateError('from the hook'));
+          return e;
+        },
+      ),
+    ).ready;
+    Tasalio.captureException(StateError('outer'));
+    await Tasalio.flush();
+    expect([for (final e in ingest.errors) e['exceptions'][0]['value']], ['outer']);
+  });
+
   test('remote config lowers a sample rate the code set', () async {
     final ingest = Ingest()..config = '{"event_sample_rate":0}';
     await Tasalio.init(options: options(ingest, eventSampleRate: 1)).ready;
