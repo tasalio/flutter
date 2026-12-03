@@ -19,10 +19,10 @@ jobs:
           flutter-version: ${{ matrix.flutter }}
           cache: true
       - name: tasalio_flutter, unit tests and spec fixtures
-        run: flutter pub get && dart analyze --no-fatal-infos && flutter test
+        run: flutter pub get && dart analyze && flutter test
       - name: tasalio_dio
         working-directory: tasalio_dio
-        run: flutter pub get && dart analyze --no-fatal-infos && flutter test
+        run: flutter pub get && dart analyze && flutter test
 
   spec:
     runs-on: ubuntu-latest
