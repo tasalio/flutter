@@ -1,0 +1,129 @@
+import 'package:http/http.dart' as http;
+
+import 'client.dart';
+import 'data.dart';
+
+enum TasalioConsent { granted, pending, denied }
+
+/// When events go out without a device and session: `always`, `onReject` (default) or `never`.
+enum TasalioCookieless { always, onReject, never }
+
+/// `storage` keeps identity and the unsent queue in the app's support folder; `memory` keeps nothing.
+enum TasalioPersistence { storage, memory }
+
+enum TasalioLevel { fatal, error, warning, info }
+
+/// Returns the record, changed or not, or null to drop it.
+typedef TasalioHook = Map<String, Object?>? Function(Map<String, Object?> record);
+
+/// Every option of spec section 1 that a mobile app has. Values from `--dart-define` fill what the code leaves unset.
+class TasalioOptions {
+  const TasalioOptions({
+    this.key = const String.fromEnvironment('TASALIO_KEY'),
+    this.host = const String.fromEnvironment('TASALIO_HOST', defaultValue: 'https://in.tasalio.com'),
+    this.enabled = const bool.fromEnvironment('TASALIO_ENABLED', defaultValue: true),
+    this.debug = const bool.fromEnvironment('TASALIO_DEBUG'),
+    this.release,
+    this.environment = const String.fromEnvironment('TASALIO_ENVIRONMENT', defaultValue: 'production'),
+    this.errors = true,
+    this.events = true,
+    this.errorSampleRate,
+    this.eventSampleRate,
+    this.tracesSampleRate,
+    this.flushAt = 20,
+    this.flushIntervalMs = 5000,
+    this.maxQueueSize = 1000,
+    this.requestTimeoutMs = 10000,
+    this.shutdownTimeoutMs = 2000,
+    this.sendDefaultPii = false,
+    this.redactedKeys = const [],
+    this.ignoreErrors = const [],
+    this.beforeSend,
+    this.beforeTrack,
+    this.beforeBreadcrumb,
+    this.integrations = const [],
+    this.defaultIntegrations = true,
+    this.tracePropagationTargets = const [],
+    this.inAppPackages = const [],
+    this.logger,
+    this.persistence = TasalioPersistence.storage,
+    this.consent = TasalioConsent.granted,
+    this.cookielessMode = TasalioCookieless.onReject,
+    this.sessionTimeoutMs = 1800000,
+    this.sessionMaxMs = 86400000,
+    this.transport,
+  });
+
+  /// The project's public key, `tsl_pk_…`. `TASALIO_KEY`.
+  final String? key;
+
+  /// `TASALIO_HOST`.
+  final String host;
+
+  /// `false` makes the SDK inert without a word. `TASALIO_ENABLED`.
+  final bool enabled;
+
+  /// Logs every drop, hold and response. `TASALIO_DEBUG`.
+  final bool debug;
+
+  /// Default: `TASALIO_RELEASE`, else `<version>+<build number>` of the app.
+  final String? release;
+
+  /// `TASALIO_ENVIRONMENT`.
+  final String environment;
+  final bool errors;
+  final bool events;
+
+  /// Random per occurrence. Default 1.
+  final double? errorSampleRate;
+
+  /// Deterministic per person. Default 1.
+  final double? eventSampleRate;
+
+  /// The sampled flag of the `traceparent` sent to your API. Default 1. `TASALIO_TRACES_SAMPLE_RATE`.
+  final double? tracesSampleRate;
+
+  /// Records that trigger a send.
+  final int flushAt;
+  final int flushIntervalMs;
+  final int maxQueueSize;
+  final int requestTimeoutMs;
+
+  /// The whole budget of `close()`.
+  final int shutdownTimeoutMs;
+
+  /// Accepted for parity with the other SDKs; the app sends no IPs, cookies or bodies either way.
+  final bool sendDefaultPii;
+
+  /// Added to the built-in list of keys whose values become `[Filtered]`.
+  final List<String> redactedKeys;
+
+  /// Substrings or `RegExp`s matched against an error's type and message.
+  final List<Pattern> ignoreErrors;
+  final TasalioHook? beforeSend;
+  final TasalioHook? beforeTrack;
+  final TasalioHook? beforeBreadcrumb;
+  final List<TasalioIntegration> integrations;
+
+  /// `false` drops the default error handlers and lifecycle events.
+  final bool defaultIntegrations;
+
+  /// Hosts (substrings or `RegExp`s of the URL) that receive `traceparent` and `baggage`. None by default.
+  final List<Pattern> tracePropagationTargets;
+
+  /// Packages whose frames are the app's own, besides the one that called `init`.
+  final List<String> inAppPackages;
+
+  /// Where the SDK writes its own messages. Default: `debugPrint`.
+  final TasalioLogger? logger;
+  final TasalioPersistence persistence;
+
+  /// `pending` sends without identity until `optIn()`.
+  final TasalioConsent consent;
+  final TasalioCookieless cookielessMode;
+  final int sessionTimeoutMs;
+  final int sessionMaxMs;
+
+  /// The HTTP client used for every request to ingest.
+  final http.Client? transport;
+}
