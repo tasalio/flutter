@@ -522,11 +522,13 @@ class TasalioClient {
         r = null;
       }
       if (r == null) {
+        _log.debug('a before-hook dropped a $category');
         d.count('before_send', category);
         return false;
       }
     }
     if (!sampled(rate, unit)) {
+      _log.debug('a $category was sampled out');
       d.count('sample_rate', category);
       return false;
     }

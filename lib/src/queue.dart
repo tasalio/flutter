@@ -123,6 +123,7 @@ class Dispatcher {
       if (victim == null) break;
       remove([victim]);
       count('queue_overflow', victim.c);
+      log.debug('the queue is full, so its oldest ${victim.c} was dropped');
     }
     return true;
   }
