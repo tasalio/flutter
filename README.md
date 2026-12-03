@@ -185,7 +185,7 @@ With `--split-debug-info` (and `--obfuscate`), Dart prints addresses instead of 
 
 ## Overhead
 
-`flutter test test/overhead_benchmark.dart`, on the Dart VM in debug (JIT) mode, where everything is slower than in a release build:
+`flutter test test/overhead_benchmark.dart` on an Apple silicon laptop, on the Dart VM in debug (JIT) mode, where everything is slower than in a release build; the first calls include compiling them:
 
 | What | Cost |
 |---|---|
