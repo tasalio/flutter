@@ -12,7 +12,7 @@ import 'package:tasalio_flutter/src/queue.dart';
 import 'package:tasalio_flutter/src/stack.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
-Map<String, dynamic> contract(String name) => jsonDecode(File('spec/contracts/$name.json').readAsStringSync()) as Map<String, dynamic>;
+Map<String, dynamic> contract(String name) => jsonDecode(File('../spec/contracts/$name.json').readAsStringSync()) as Map<String, dynamic>;
 
 /// Records every body sent to ingest; answers 202, or fails the connection while [offline].
 class Ingest {

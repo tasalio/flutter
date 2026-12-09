@@ -8,7 +8,7 @@ import 'package:tasalio_flutter/src/data.dart';
 import 'package:tasalio_flutter/src/platform.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
-/// `flutter test --platform chrome [--wasm] --dart-define=SAMPLING=$(jq -c .cases spec/fixtures/sampling.json | base64 -w0) test/web_test.dart`
+/// `flutter test --platform chrome [--wasm] --dart-define=SAMPLING=$(jq -c .cases ../spec/fixtures/sampling.json | base64 -w0) test/web_test.dart`
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 

@@ -1,0 +1,24 @@
+name: Release
+# pub.dev publishes only from a pushed tag: <package>-v<version>, such as tasalio_http-v0.1.0.
+# The package's folder has the package's name.
+on:
+  push:
+    tags: ['tasalio_*-v[0-9]+.[0-9]+.[0-9]+*']
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    outputs:
+      dir: ${{ steps.dir.outputs.dir }}
+    steps:
+      - id: dir
+        run: echo "dir=${GITHUB_REF_NAME%-v*}" >> "$GITHUB_OUTPUT"
+
+  pub-dev:
+    needs: package
+    permissions:
+      id-token: write
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
+    with:
+      environment: pub.dev
+      working-directory: ${{ needs.package.outputs.dir }}

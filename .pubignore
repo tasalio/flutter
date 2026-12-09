@@ -1,9 +1,0 @@
-.dart_tool/
-build/
-pubspec.lock
-.flutter-plugins
-.flutter-plugins-dependencies
-spec/
-tasalio_dio/
-tasalio-spec.json
-.github/

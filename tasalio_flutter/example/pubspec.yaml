@@ -12,7 +12,7 @@ dependencies:
   tasalio_flutter:
     path: ../
   tasalio_http:
-    path: ../tasalio_http
+    path: ../../tasalio_http
 
 dependency_overrides:
   tasalio_flutter:

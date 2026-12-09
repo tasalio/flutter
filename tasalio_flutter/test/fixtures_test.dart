@@ -8,9 +8,9 @@ import 'package:tasalio_flutter/src/data.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
 Map<String, dynamic> load(String name) => jsonDecode(File(name).readAsStringSync()) as Map<String, dynamic>;
-final skipped = (load('tasalio-spec.json')['skipped'] as Map).cast<String, String>();
-final capabilities = (load('tasalio-spec.json')['capabilities'] as List).cast<String>();
-List<Map<String, dynamic>> cases(String file, String key) => (load('spec/fixtures/$file.json')[key] as List).cast<Map<String, dynamic>>();
+final skipped = (load('../tasalio-spec.json')['skipped'] as Map).cast<String, String>();
+final capabilities = (load('../tasalio-spec.json')['capabilities'] as List).cast<String>();
+List<Map<String, dynamic>> cases(String file, String key) => (load('../spec/fixtures/$file.json')[key] as List).cast<Map<String, dynamic>>();
 
 class Wire {
   Wire(this.endpoint, this.kind, this.value);

@@ -22,8 +22,10 @@ jobs:
           flutter-version: ${{ matrix.flutter }}
           cache: true
       - name: tasalio_flutter, unit tests, spec fixtures and fault injection
+        working-directory: tasalio_flutter
         run: flutter pub get && dart analyze && flutter test
       - name: overhead
+        working-directory: tasalio_flutter
         run: flutter test test/overhead_benchmark.dart
       - name: tasalio_dio
         working-directory: tasalio_dio
@@ -71,7 +73,7 @@ jobs:
           channel: stable
           cache: true
       - name: build the example for Android
-        working-directory: example
+        working-directory: tasalio_flutter/example
         run: flutter pub get && flutter analyze --no-fatal-infos && flutter build apk --debug
 
   web:
@@ -83,11 +85,12 @@ jobs:
           channel: stable
           cache: true
       - name: sampling and requests in Chrome, compiled to JavaScript and to WebAssembly
+        working-directory: tasalio_flutter
         run: |
           flutter pub get
-          cases=$(jq -c .cases spec/fixtures/sampling.json | base64 -w0)
+          cases=$(jq -c .cases ../spec/fixtures/sampling.json | base64 -w0)
           flutter test --platform chrome --dart-define=SAMPLING=$cases test/web_test.dart
           flutter test --platform chrome --wasm --dart-define=SAMPLING=$cases test/web_test.dart
       - name: build the example for the web, and for WebAssembly
-        working-directory: example
+        working-directory: tasalio_flutter/example
         run: flutter pub get && flutter build web && flutter build web --wasm
