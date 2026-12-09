@@ -2,6 +2,8 @@ name: tasalio_flutter
 description: Tasalio for Flutter. Errors, events, screens, sessions and an offline queue, in pure Dart.
 version: 0.1.0
 homepage: https://tasalio.com/docs/install/flutter
+repository: https://github.com/tasalio/flutter
+issue_tracker: https://github.com/tasalio/flutter/issues
 topics: [error-tracking, analytics, crash-reporting, monitoring]
 
 environment:
