@@ -145,7 +145,7 @@ File writes run on `dart:io`'s own threads, and a body over 64 KiB is compressed
 
 Flutter stable releases of the last 12 months, Flutter 3.38 / Dart 3.10 and newer today; CI tests the oldest, the newest stable and beta. A raise of the minimum comes in a minor release before 1.0 and a major one after. Until 1.0 the API may change in a minor release, each change listed in the changelog; from 1.0 it follows semver.
 
-## Not in v1
+## Not supported yet
 
 - Native crashes: NDK crashes on Android and signals on iOS. Dart errors are caught; a crash in platform code is not.
 - Turning `--split-debug-info` addresses and obfuscated names back into code.

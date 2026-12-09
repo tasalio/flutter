@@ -5,6 +5,8 @@ on:
   push:
     tags: ['tasalio_*-v[0-9]+.[0-9]+.[0-9]+*']
 
+permissions: {}
+
 jobs:
   package:
     runs-on: ubuntu-latest

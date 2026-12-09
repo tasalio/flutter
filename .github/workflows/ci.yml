@@ -36,29 +36,13 @@ jobs:
 
   spec:
     runs-on: ubuntu-latest
-    env:
-      APP_ID: ${{ secrets.TASALIO_CI_APP_ID }}
     steps:
       - uses: actions/checkout@v5
-      - if: env.APP_ID == ''
-        run: echo "::warning::TASALIO_CI_APP_ID and TASALIO_CI_APP_KEY are not set, so the spec copy is not checked. Add the CI GitHub App's id and key."
-      - uses: actions/create-github-app-token@v3
-        if: env.APP_ID != ''
-        id: token
-        with:
-          app-id: ${{ secrets.TASALIO_CI_APP_ID }}
-          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
-          owner: tasalio
-          repositories: spec
-          permission-contents: read
       - uses: actions/checkout@v5
-        if: env.APP_ID != ''
         with:
           repository: tasalio/spec
-          token: ${{ steps.token.outputs.token }}
           path: .spec
-      - if: env.APP_ID != ''
-        run: .spec/bin/sync --check .
+      - run: .spec/bin/sync --check .
 
   android:
     runs-on: ubuntu-latest
