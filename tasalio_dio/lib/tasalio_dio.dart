@@ -23,7 +23,7 @@ class TasalioDioInterceptor extends Interceptor {
         level: status == 0 || status >= 400 ? 'error' : 'info',
         data: {
           'method': o.method,
-          'url': o.uri.toString().split(RegExp('[?#]')).first,
+          'url': o.uri.toString(),
           'status_code': status,
           if (o.extra[_started] case final DateTime t) 'duration_ms': DateTime.now().difference(t).inMilliseconds,
         },

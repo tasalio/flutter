@@ -388,6 +388,12 @@ void main() {
     }
   });
 
+  group('privacy.json', () {
+    for (final c in cases('privacy', 'cases').where((c) => capabilities.contains(c['capability']))) {
+      test(c['name'], () => expect(reduceUrl(c['in'] as String), c['out']));
+    }
+  });
+
   test('stacks.json cases are listed as skipped', () {
     for (final c in cases('stacks', 'cases')) {
       expect(skipped, contains(c['name']));

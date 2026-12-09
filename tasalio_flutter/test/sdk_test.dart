@@ -21,7 +21,7 @@ class Ingest {
   final agents = <String, String?>{};
   var config = '{}';
   Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
-    agents[url.path] = headers['User-Agent'];
+    agents[url.path] = '${headers['User-Agent']} | ${headers['Authorization']}';
     if (url.path == '/v1/config') return (status: 200, headers: <String, String>{}, body: config);
     if (offline) throw const SocketException('Network is unreachable');
     final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
@@ -321,20 +321,20 @@ void main() {
     expect(Tasalio.traceHeaders(Uri.parse('https://ingest.test/v1/batch')), isEmpty);
   });
 
-  test('every request to ingest names the SDK in User-Agent', () async {
+  test('every request to ingest names the SDK in User-Agent and carries the key as a bearer token', () async {
     final ingest = Ingest();
     await Tasalio.init(options: options(ingest)).ready;
     Tasalio.track('signed_up');
     Tasalio.captureMessage('boom');
     expect(await Tasalio.flush(), true);
-    expect(ingest.agents, {for (final p in ['/v1/config', '/v1/batch', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion'});
+    expect(ingest.agents, {for (final p in ['/v1/config', '/v1/batch', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion | Bearer tsl_pk_test'});
   });
 
-  test('the default transport sends over dart:io, names the SDK and never follows a redirect', () async {
+  test('the default transport sends over dart:io, names the SDK, carries the key as a bearer token and never follows a redirect', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final seen = <String, String?>{};
     server.listen((req) async {
-      seen[req.uri.path] = req.headers.value('user-agent');
+      seen[req.uri.path] = '${req.headers.value('user-agent')} | ${req.headers.value('authorization')}';
       await req.drain<void>();
       req.response.statusCode = req.uri.path == '/v1/errors' ? 307 : 202;
       if (req.uri.path == '/v1/errors') req.response.headers.set('location', '/v1/elsewhere');
@@ -348,7 +348,7 @@ void main() {
       await Tasalio.close(0);
     }, _RealHttp());
     await server.close();
-    expect(seen, {for (final p in ['/v1/config', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion'});
+    expect(seen, {for (final p in ['/v1/config', '/v1/errors']) p: 'tasalio-flutter/$sdkVersion | Bearer tsl_pk_test'});
   });
 
   test('the error handlers report, chain to the handlers already there, and step aside on close', () async {

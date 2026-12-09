@@ -16,7 +16,7 @@ class TasalioHttpClient extends http.BaseClient {
     final started = DateTime.now();
     void crumb(int status) => Tasalio.client?.addBreadcrumb(category: 'http', type: 'http', level: status == 0 || status >= 400 ? 'error' : 'info', data: {
           'method': request.method,
-          'url': request.url.replace(query: '', fragment: '').toString().replaceFirst(RegExp(r'[?#]+$'), ''),
+          'url': request.url.toString(),
           'status_code': status,
           'duration_ms': DateTime.now().difference(started).inMilliseconds,
         });

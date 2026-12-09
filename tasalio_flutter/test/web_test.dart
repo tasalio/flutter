@@ -21,7 +21,7 @@ void main() {
     expect([threshold(0.25), threshold(0.1), threshold(0.333)], ['c', 'e666666666666', 'aac083126e979']);
   });
 
-  test('requests are CORS-simple with the key in the query, identity is kept, and bodies are gzipped', () async {
+  test('requests carry the key as a bearer token, identity is kept, and bodies are gzipped', () async {
     final seen = <(Uri, Map<String, String>)>[];
     final options = TasalioOptions(
       key: 'tsl_pk_test',
@@ -35,8 +35,8 @@ void main() {
     await Tasalio.init(options: options).ready;
     Tasalio.track('on_the_web');
     expect(await Tasalio.flush(), true);
-    expect(seen.last.$1.queryParameters['_k'], 'tsl_pk_test');
-    expect(seen.last.$2, {'Content-Type': 'text/plain'});
+    expect(seen.last.$1.hasQuery, false);
+    expect(seen.last.$2, {'Content-Type': 'application/json', 'Authorization': 'Bearer tsl_pk_test'});
     final device = Tasalio.getDeviceId();
     expect(device, isNotNull);
     await Tasalio.close();

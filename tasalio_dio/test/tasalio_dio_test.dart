@@ -43,7 +43,7 @@ void main() {
     final dio = Dio()
       ..httpClientAdapter = adapter
       ..interceptors.add(TasalioDioInterceptor());
-    final res = await dio.get<Map<String, dynamic>>('https://api.shop.test/cart?token=1');
+    final res = await dio.get<Map<String, dynamic>>('https://user:pass@api.shop.test/carts/48213?token=1');
     expect(res.data, {'ok': true});
     expect(adapter.seen.single.headers['traceparent'], isNotNull);
     expect(adapter.seen.single.headers['baggage'], contains('tasalio.device_id='));
@@ -53,7 +53,7 @@ void main() {
     Tasalio.captureMessage('after requests');
     await Tasalio.flush();
     final crumbs = sent.single['breadcrumbs'] as List;
-    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/cart', 200), ('https://other.test/missing', 404)]);
+    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/carts/*', 200), ('https://other.test/missing', 404)]);
     await Tasalio.close(0);
     dir.deleteSync(recursive: true);
   });

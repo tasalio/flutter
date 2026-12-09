@@ -101,7 +101,7 @@ class TasalioScope {
           if (message != null) 'message': cut(message, 1024),
           'level': ?level,
           'type': ?type,
-          if (data != null) 'data': clean(data, _c._redact, string: 1024),
+          if (data != null) 'data': clean({...data, if (data['url'] case final String url) 'url': reduceUrl(url)}, _c._redact, string: 1024),
         };
         final hook = _c._o.beforeBreadcrumb;
         if (hook != null) crumb = hook(crumb);
@@ -216,8 +216,8 @@ class TasalioClient {
   Future<void> _config() async {
     Object? body;
     try {
-      final headers = kIsWeb ? const <String, String>{} : {'X-Tasalio-Key': _o.key!, 'User-Agent': _userAgent};
-      final res = await _net.send('GET', _url('/v1/config'), headers, const []).timeout(Duration(milliseconds: _o.requestTimeoutMs));
+      final headers = {'Authorization': 'Bearer ${_o.key}', if (!kIsWeb) 'User-Agent': _userAgent};
+      final res = await _net.send('GET', Uri.parse('$_host/v1/config'), headers, const []).timeout(Duration(milliseconds: _o.requestTimeoutMs));
       if (res.status == 200) body = jsonDecode(res.body);
     } catch (_) {
       // the local options stand
@@ -273,18 +273,17 @@ class TasalioClient {
     return false;
   }
 
-  /// Browsers get CORS-simple requests, so the key and the compression ride in the query (spec section 15.2).
-  Uri _url(String path, [bool zipped = false]) =>
-      Uri.parse(kIsWeb ? '$_host$path?_k=${Uri.encodeQueryComponent(_o.key!)}${zipped ? '&compression=gzip' : ''}' : '$_host$path');
-
   Future<Reply> _send(String path, String body, bool zip) async {
     try {
       Future<TasalioReply> post() async {
         final zipped = zip && body.length >= 1024 ? await compress(body) : null;
-        final headers = kIsWeb
-            ? const {'Content-Type': 'text/plain'}
-            : {'Content-Type': 'application/json', 'X-Tasalio-Key': _o.key!, 'User-Agent': _userAgent, if (zipped != null) 'Content-Encoding': 'gzip'};
-        return _net.send('POST', _url(path, zipped != null), headers, zipped ?? utf8.encode(body));
+        final headers = {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ${_o.key}',
+          if (!kIsWeb) 'User-Agent': _userAgent,
+          if (zipped != null) 'Content-Encoding': 'gzip',
+        };
+        return _net.send('POST', Uri.parse('$_host$path'), headers, zipped ?? utf8.encode(body));
       }
 
       final res = await post().timeout(Duration(milliseconds: _o.requestTimeoutMs));

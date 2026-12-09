@@ -33,7 +33,7 @@ void main() {
       if (req.url.host == 'down.test') throw failure;
       return http.Response('ok', 201);
     }));
-    final res = await client.get(Uri.parse('https://api.shop.test/cart?secret=1'));
+    final res = await client.get(Uri.parse('https://user:pass@api.shop.test/carts/48213?secret=1'));
     expect((res.statusCode, res.body), (201, 'ok'));
     expect(seen.single.headers['traceparent'], isNotNull);
     await expectLater(client.get(Uri.parse('https://down.test/')), throwsA(same(failure)));
@@ -42,7 +42,7 @@ void main() {
     Tasalio.captureMessage('after requests');
     await Tasalio.flush();
     final crumbs = sent.single['breadcrumbs'] as List;
-    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/cart', 201), ('https://down.test/', 0)]);
+    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/carts/*', 201), ('https://down.test/', 0)]);
     await Tasalio.close(0);
     dir.deleteSync(recursive: true);
   });

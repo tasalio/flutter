@@ -154,6 +154,22 @@ bool sensitive(String key, List<String> extra) {
 /// The built-in list and `redactedKeys` as words, worked out once.
 final _listed = <String, String>{};
 
+/// Without userinfo, query and fragment, and with each id, email or token segment as `*` (spec section 19).
+String reduceUrl(String url) {
+  final origin = RegExp(r'^(?:[a-zA-Z][a-zA-Z\d+.\-]*:)?(?://[^/?#]*)?').firstMatch(url)![0]!;
+  final path = url.substring(origin.length).split(RegExp('[?#]')).first;
+  return origin.replaceFirst(RegExp(r'//[^/?#]*@'), '//') +
+      path.split('/').map((s) {
+        var d = s;
+        try {
+          d = Uri.decodeComponent(s);
+        } catch (_) {
+          // a stray % is read as written
+        }
+        return RegExp(r'^\d+$').hasMatch(d) || d.contains('@') || (d.runes.length >= 16 && RegExp(r'\d|^[\da-fA-F-]+$').hasMatch(d)) ? '*' : s;
+      }).join('/');
+}
+
 bool matches(List<Pattern> patterns, String value) => patterns.any((p) {
       try {
         return p is RegExp ? p.hasMatch(value) : value.contains(p);
