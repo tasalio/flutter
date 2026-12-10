@@ -24,15 +24,34 @@ jobs:
       - name: tasalio_flutter, unit tests, spec fixtures and fault injection
         working-directory: tasalio_flutter
         run: flutter pub get && dart analyze && flutter test
-      - name: overhead
-        working-directory: tasalio_flutter
-        run: flutter test test/overhead_benchmark.dart
       - name: tasalio_dio
         working-directory: tasalio_dio
         run: flutter pub get && dart analyze && flutter test
       - name: tasalio_http
         working-directory: tasalio_http
         run: flutter pub get && dart analyze && flutter test
+
+  # Spec section 27: counters fail past their budget and past the base branch's plus 10%, timings at twice the base branch's.
+  overhead:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          cache: true
+      - name: the base branch's numbers
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add "$RUNNER_TEMP/base" ${{ github.event.pull_request.base.sha }}
+          cd "$RUNNER_TEMP/base/tasalio_flutter"
+          flutter pub get
+          BENCH_OUT="$RUNNER_TEMP/base.json" flutter test test/overhead_benchmark.dart
+      - name: this change's numbers, against the budgets and the base branch's
+        working-directory: tasalio_flutter
+        run: flutter pub get && BENCH_OUT="$RUNNER_TEMP/head.json" BENCH_BASE="$RUNNER_TEMP/base.json" flutter test test/overhead_benchmark.dart
 
   spec:
     runs-on: ubuntu-latest

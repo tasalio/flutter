@@ -142,15 +142,18 @@ npx @tasalio/cli symbols upload build/symbols --release 1.4.0+12
 
 ## Overhead
 
-`flutter test test/overhead_benchmark.dart` on an Apple silicon laptop, on the Dart VM in debug (JIT) mode, where everything is slower than in a release build; the first calls include compiling them:
+`flutter test test/overhead_benchmark.dart` in Linux on an Apple silicon laptop, on the Dart VM in debug (JIT) mode, where everything is slower than in a release build:
 
 | What | Cost |
 |---|---|
-| `track()` | 53 µs a call, 41 µs once the queue is full |
-| `captureException()` with a stack | 94 µs a call |
-| `traceHeaders()` (each `tasalio_http` or `tasalio_dio` request) | 3.3 µs a call |
-| Queue at its cap (1000 events) | 402 KiB, held in memory as written and on disk |
-| Send path for 1000 events | body 0.9 ms; gzip 9.6 ms on a background isolate, 403 KiB to 29 KiB |
+| `track()` | 43 µs a call, against a budget of 0.5 ms on the UI thread |
+| `captureException()` with a stack | 132 µs the first of its kind, 65 µs deduplicated |
+| `traceHeaders()` (each `tasalio_http` or `tasalio_dio` request) | 3.4 µs a call |
+| Queue at 1,000 records of 1 KiB | 841 records, 1,023 KiB held as written, in memory and on disk (`maxQueueBytes`); the budget is 2 MiB |
+| Sending | 1.6 µs a record to build the body; gzip off the UI isolate, 1,024 KiB to 30 KiB |
+| Requests for 1,000 events | 20 |
+
+CI runs it on every change: the queue's bytes and the requests per 1,000 events fail past their budgets and past the base branch's plus 10%, and on a pull request every timing fails at twice the base branch's.
 
 File writes run on `dart:io`'s own threads, and a body over 64 KiB is compressed on a background isolate, so the UI isolate never waits on either. With ingest down, slow, failing or answering garbage, captures stay as fast and nothing reaches your app: `test/faults_test.dart` proves it against a local stub.
 
