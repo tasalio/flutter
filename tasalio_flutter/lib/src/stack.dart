@@ -18,7 +18,7 @@ String? packageOf(String file) => file.startsWith('package:') ? file.substring(8
 
 /// Dart VM stack text to wire frames: crash last, 0-based columns, `in_app` for every package but Flutter's,
 /// the SDK's and the excluded ones (spec section 7.1). A `--split-debug-info` build prints `abs` addresses under
-/// a `build_id` header instead: those become `instruction_addr` frames and an image, as Sentry sends them.
+/// a `build_id` header instead: those become `instruction_addr` frames and an image.
 ({List<Props> frames, Props? image}) parseStack(String stack, InApp app) {
   final frames = <Props>[];
   var native = false;
