@@ -31,6 +31,9 @@ const _releaseVars = [
   'COMMIT_REF', 'GIT_COMMIT', 'BUILD_VCS_NUMBER',
 ];
 
+/// The pubspec's `<version>+<build number>`, compiled in, else a Linux bundle's.
+String? _build() => _buildName.isEmpty ? bundleVersion() : (_buildNumber.isEmpty ? _buildName : '$_buildName+$_buildNumber');
+
 /// The `release` option, `TASALIO_RELEASE`, the build's own `<version>+<build number>`, then the environment.
 String? detectRelease(String? given) {
   String? usable(String? v, [String name = '']) {
@@ -40,8 +43,7 @@ String? detectRelease(String? given) {
 
   return usable(given) ??
       usable(_envRelease) ??
-      (_buildName.isEmpty ? null : (_buildNumber.isEmpty ? _buildName : '$_buildName+$_buildNumber')) ??
-      bundleVersion() ??
+      _build() ??
       [for (final k in _releaseVars) usable(env(k), k)].nonNulls.firstOrNull;
 }
 
@@ -135,7 +137,7 @@ class TasalioClient {
     }
     _d = Dispatcher(send: _send, log: _log, maxQueueSize: _o.maxQueueSize, maxBytes: maxQueueBytes, added: _stored, removed: _unstored);
     _waiting = [];
-    _info = _guard('device context', about) ?? {};
+    _info = {...?_guard('device context', about), ...appVersion(_build())};
     _release = _guard<String?>('release', () => detectRelease(_o.release));
     _d!.context = jsonEncode({r'$lib': lib, r'$lib_version': sdkVersion, r'$spec': specVersion, r'$environment': _o.environment, r'$release': ?_release});
     // The error handlers go in before anything waits, so an error while storage is read is still caught.
@@ -710,7 +712,9 @@ class TasalioClient {
   void track(String name, [Map<String, Object?>? properties]) => _when(() => _track(name, properties));
 
   /// A screen view: `$screen` with the screen's name, which also becomes `$route` on what follows, and a new trace.
+  /// A name starting with `/` is a path, reduced like a URL path (spec section 19).
   void screen(String name, [Map<String, Object?>? properties]) => _when(() {
+        if (name.startsWith('/')) name = reduceUrl(name);
         if (name.isEmpty) return _log.warn('screen needs a name; nothing was sent');
         if (name == _screen) return;
         _page.addBreadcrumb(category: 'navigation', data: {'from': ?_screen, 'to': name});

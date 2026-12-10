@@ -424,6 +424,29 @@ void main() {
     expect([for (final e in ingest.sent) e['payload'][r'$screen_name']], ['/', '/users/:id', '/', 'named dialog']);
     expect(ingest.sent[1]['context'][r'$route'], '/users/:id');
   });
+
+  test('a screen name that is a path is reduced: no query or fragment, ids, emails and tokens as *', () async {
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest)).ready;
+    TasalioNavigatorObserver().didPush(
+        MaterialPageRoute<void>(settings: const RouteSettings(name: '/users/48213?email=dana@example.com#top'), builder: (_) => const SizedBox()), null);
+    Tasalio.screen('/reset/dana@example.com');
+    Tasalio.screen('Checkout?step=2');
+    await Tasalio.flush();
+    expect([for (final e in ingest.sent) e['payload'][r'$screen_name']], ['/users/*', '/reset/*', 'Checkout?step=2']);
+    expect(ingest.sent[1]['context'][r'$route'], '/reset/*');
+  });
+
+  test('the context names the IANA time zone, and the app version and build from <version>+<build number>', () async {
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest)).ready;
+    Tasalio.track('opened');
+    await Tasalio.flush();
+    expect(ingest.event('opened')!['context'][r'$timezone'], Platform.isWindows ? isNull : matches(RegExp(r'^(UTC|[A-Z][A-Za-z_-]+(/[A-Za-z0-9_+-]+)+)$')));
+    expect(appVersion('1.4.0+12'), {r'$app_version': '1.4.0', r'$app_build': '12'});
+    expect(appVersion('1.4.0'), {r'$app_version': '1.4.0'});
+    expect(appVersion(null), isEmpty);
+  });
 }
 
 class Wrapped implements Exception {

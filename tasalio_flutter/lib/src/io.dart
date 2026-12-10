@@ -43,6 +43,13 @@ Props about() {
     out[r'$screen_height'] = size.height.round();
   });
   read(() => out[r'$locale'] = PlatformDispatcher.instance.locale.toLanguageTag());
+  read(() {
+    out[r'$timezone'] = Platform.isAndroid
+        ? _native(DynamicLibrary.open('libc.so'), 'persist.sys.timezone')
+        : Platform.isIOS || Platform.isMacOS
+            ? _appleZone()
+            : RegExp(r'zoneinfo/+(.+)$').firstMatch(Link('/etc/localtime').targetSync())?[1];
+  });
   out.removeWhere((_, v) => v == null || v == '');
   return out;
 }
@@ -69,6 +76,27 @@ String? _native(DynamicLibrary libc, String name) {
     return utf8.decode(text.sublist(0, end < 0 ? 239 : end), allowMalformed: true).trim();
   } finally {
     free(mem);
+  }
+}
+
+/// The IANA name of the device's time zone, from CoreFoundation.
+String? _appleZone() {
+  final cf = DynamicLibrary.process();
+  final zone = cf.lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>('CFTimeZoneCopyDefault')();
+  final malloc = cf.lookupFunction<Pointer<Uint8> Function(IntPtr), Pointer<Uint8> Function(int)>('malloc');
+  final free = cf.lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>('free');
+  final mem = malloc(256);
+  try {
+    final name = cf.lookupFunction<Pointer<Void> Function(Pointer<Void>), Pointer<Void> Function(Pointer<Void>)>('CFTimeZoneGetName')(zone);
+    const utf8Encoding = 0x08000100;
+    final ok = cf.lookupFunction<Bool Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Uint32), bool Function(Pointer<Void>, Pointer<Uint8>, int, int)>(
+        'CFStringGetCString')(name, mem, 256, utf8Encoding);
+    if (!ok) return null;
+    final text = mem.asTypedList(256);
+    return utf8.decode(text.sublist(0, text.indexOf(0)));
+  } finally {
+    free(mem);
+    cf.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>('CFRelease')(zone);
   }
 }
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- A screen name starting with `/`, from `TasalioNavigatorObserver` or `Tasalio.screen`, is reduced like a URL path: its query and fragment go, and each id, email or token segment becomes `*`. Before, a route named `/users/48213?email=…` was sent as written, in `$screen_name` and in the `$route` of what followed.
+- The context carries `$timezone`, the device's IANA time zone (Android, iOS, macOS, Linux and the web; left out on Windows), and `$app_version` and `$app_build` from the `<version>+<build number>` the release is detected from.
+
 ## 0.2.0
 
 Implements SDK spec 1.4.0.

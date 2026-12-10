@@ -4,6 +4,7 @@ import 'client.dart';
 
 /// A `$screen` for every page route by its name: `MaterialApp(navigatorObservers: [TasalioNavigatorObserver()])`,
 /// or `GoRouter(observers: [TasalioNavigatorObserver()])`, where the name is the route's `name` or path template.
+/// A name starting with `/` is reduced like a URL path: no query or fragment, each id, email or token segment `*`.
 /// Dialogs, routes without a name and navigation while the app is in the background are left out. Use one observer
 /// per navigator: a `ShellRoute` takes its own in `observers`.
 class TasalioNavigatorObserver extends NavigatorObserver {

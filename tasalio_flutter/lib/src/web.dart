@@ -23,6 +23,11 @@ Props about() {
   } catch (_) {
     // no view yet
   }
+  try {
+    out[r'$timezone'] = ((globalContext['Intl'] as JSObject).callMethod<JSObject>('DateTimeFormat'.toJS).callMethod<JSObject>('resolvedOptions'.toJS)['timeZone'] as JSString?)?.toDart;
+  } catch (_) {
+    // no Intl time zone in this browser
+  }
   out.removeWhere((_, v) => v == null);
   return out;
 }

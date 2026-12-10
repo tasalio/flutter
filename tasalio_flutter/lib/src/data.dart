@@ -154,6 +154,13 @@ bool sensitive(String key, List<String> extra) {
 /// The built-in list and `redactedKeys` as words, worked out once.
 final _listed = <String, String>{};
 
+/// `$app_version` and `$app_build` from a `<version>+<build number>`.
+Props appVersion(String? build) {
+  if (build == null) return {};
+  final [version, ...number] = build.split('+');
+  return {r'$app_version': version, if (number.isNotEmpty) r'$app_build': number.join('+')};
+}
+
 /// Without userinfo, query and fragment, and with each id, email or token segment as `*` (spec section 19).
 String reduceUrl(String url) {
   final origin = RegExp(r'^(?:[a-zA-Z][a-zA-Z\d+.\-]*:)?(?://[^/?#]*)?').firstMatch(url)![0]!;

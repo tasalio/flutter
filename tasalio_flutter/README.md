@@ -51,10 +51,10 @@ GoRouter(observers: [TasalioNavigatorObserver()], routes: [...]);
 
 - **Errors:** `FlutterError.onError` (build, layout, paint) and `PlatformDispatcher.onError`, chained to the handlers already there, which keep working. Each error carries its cause chain (`AsyncError`, every `ParallelWaitError` failure, a `cause` or `error` getter such as `DioException`'s), Flutter's own description of what went wrong, breadcrumbs, tags and the current screen. Every package's frames count as your code except Flutter's and Tasalio's; `inAppExcludes` takes more out. On the web, where `PlatformDispatcher.onError` misses async errors, `appRunner` runs in a guarded zone.
 - **Other isolates:** `final stop = Tasalio.watchIsolate(isolate);` reports its uncaught errors until it exits. Tasalio calls made inside another isolate do nothing: report from the root isolate.
-- **Screens:** a `$screen` per named page route. The name is `$route` on everything after it. Dialogs, unnamed routes and navigation while the app is in the background are left out. `TasalioNavigatorObserver(nameExtractor: ..., routeFilter: ...)` changes both.
+- **Screens:** a `$screen` per named page route. The name is `$route` on everything after it. A name starting with `/` is reduced like a URL path: its query and fragment go, and each id, email or token segment becomes `*`. Dialogs, unnamed routes and navigation while the app is in the background are left out. `TasalioNavigatorObserver(nameExtractor: ..., routeFilter: ...)` changes both.
 - **Lifecycle:** `$app_open` (with `$from_background`) once the app is shown, and `$app_background` when it is hidden, on every platform. Losing focus or going away saves and sends the queue. An engine that never shows a screen, such as a push-message handler's, sends neither.
 - **Sessions:** a new session at each cold start, kept across the background for 30 minutes of inactivity, 24 hours at most.
-- **Device:** OS, OS version, model, screen size and locale, from `dart:io`, the engine and libc, with no plugin.
+- **Device:** OS, OS version, model, screen size, locale, time zone and app version and build, from `dart:io`, the engine, libc and CoreFoundation, with no plugin.
 - **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. `TasalioHttpClient()` from `tasalio_http` does it for `package:http`, `TasalioDioInterceptor()` from `tasalio_dio` for dio; both leave a breadcrumb per request.
 
 ```dart
