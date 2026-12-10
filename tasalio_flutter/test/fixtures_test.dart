@@ -524,6 +524,8 @@ void main() {
   setUp(() {
     dir = Directory.systemTemp.createTempSync('tasalio');
     Tasalio.storageDirectory = () async => dir.path;
+    // flutter test compiles in this package's own version as the app's from Flutter 3.50
+    Tasalio.build = () => null;
   });
   tearDown(() async {
     await Tasalio.close(0);

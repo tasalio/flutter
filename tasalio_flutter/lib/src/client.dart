@@ -37,9 +37,6 @@ const _releaseVars = [
   'COMMIT_REF', 'GIT_COMMIT', 'BUILD_VCS_NUMBER',
 ];
 
-/// The pubspec's `<version>+<build number>`, compiled in, else a Linux bundle's.
-String? _build() => _buildName.isEmpty ? bundleVersion() : (_buildNumber.isEmpty ? _buildName : '$_buildName+$_buildNumber');
-
 /// A value that is empty, its own variable's name or a `$NAME` nothing expanded is no release.
 String? _usable(String? v, [String name = '']) {
   final t = v?.trim() ?? '';
@@ -48,7 +45,7 @@ String? _usable(String? v, [String name = '']) {
 
 /// The `release` option, `TASALIO_RELEASE`, the build's own `<version>+<build number>`, then the environment.
 String? detectRelease(String? given, [String? Function(String name) read = env]) =>
-    _usable(given) ?? _usable(_envRelease) ?? _build() ?? [for (final k in _releaseVars) _usable(read(k), k)].nonNulls.firstOrNull;
+    _usable(given) ?? _usable(_envRelease) ?? Tasalio.build() ?? [for (final k in _releaseVars) _usable(read(k), k)].nonNulls.firstOrNull;
 
 typedef _Trace = ({String id, String span, bool sampled, String? state});
 
@@ -478,7 +475,7 @@ class TasalioClient {
     final store = _store;
     if (!_announce || _launched || !_open || store == null || !store.writable) return;
     _launched = true;
-    final now = _build() ?? _usable(_o.release) ?? _usable(_envRelease);
+    final now = Tasalio.build() ?? _usable(_o.release) ?? _usable(_envRelease);
     final was = _kv['tsl_app'];
     if (was == null) {
       if (_kv['tsl_did'] == null && !store.lost) _track(r'$app_install', null, internal: true);
@@ -612,7 +609,7 @@ class TasalioClient {
   // The record pipeline (spec section 14).
 
   Props _context() => {
-        ...(_info ??= {...?_guard('device context', about), ...appVersion(_build())}),
+        ...(_info ??= {...?_guard('device context', about), ...appVersion(Tasalio.build())}),
         if (_screen != null) r'$screen_name': _screen,
         if (_screen != null) r'$route': _screen,
       };
@@ -1119,6 +1116,10 @@ abstract final class Tasalio {
   /// Where identity and the unsent queue are kept. Tests point it elsewhere.
   @visibleForTesting
   static Future<String> Function() storageDirectory = () async => (await getApplicationSupportDirectory()).path;
+
+  /// The app's `<version>+<build number>`: the pubspec's, compiled in, else a Linux bundle's.
+  @visibleForTesting
+  static String? Function() build = () => _buildName.isEmpty ? bundleVersion() : (_buildNumber.isEmpty ? _buildName : '$_buildName+$_buildNumber');
 
   static TasalioClient? get client => _client;
 
