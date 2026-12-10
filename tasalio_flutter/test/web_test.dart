@@ -21,22 +21,23 @@ void main() {
     expect([threshold(0.25), threshold(0.1), threshold(0.333)], ['c', 'e666666666666', 'aac083126e979']);
   });
 
-  test('requests carry the key as a bearer token, identity is kept, and bodies are gzipped', () async {
-    final seen = <(Uri, Map<String, String>)>[];
+  test('requests are simple requests with the key in the query (spec section 15.2), identity is kept, and bodies are gzipped', () async {
+    final seen = <(Uri, Map<String, String>, List<int>)>[];
     final options = TasalioOptions(
       key: 'tsl_pk_test',
       host: 'https://ingest.test',
       defaultIntegrations: false,
-      transport: (_, url, headers, _) async {
-        seen.add((url, headers));
+      transport: (_, url, headers, body) async {
+        seen.add((url, headers, body));
         return (status: 202, headers: <String, String>{}, body: '{}');
       },
     );
     await Tasalio.init(options: options).ready;
     Tasalio.track('on_the_web');
     expect(await Tasalio.flush(), true);
-    expect(seen.last.$1.hasQuery, false);
-    expect(seen.last.$2, {'Content-Type': 'application/json', 'Authorization': 'Bearer tsl_pk_test'});
+    final (url, headers, body) = seen.last;
+    expect(url.queryParameters, {'_k': 'tsl_pk_test', if (body.length > 1 && body[0] == 0x1f && body[1] == 0x8b) 'compression': 'gzip'});
+    expect(headers, {'Content-Type': 'text/plain'});
     final device = Tasalio.getDeviceId();
     expect(device, isNotNull);
     await Tasalio.close();

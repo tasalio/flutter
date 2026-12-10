@@ -38,7 +38,8 @@ Future<(String, Future<void> Function())> stub(String mode) async {
             await res.flush();
             await Future<void>.delayed(const Duration(milliseconds: 250));
           }
-          return Future<void>.delayed(const Duration(seconds: 10));
+          await Future<void>.delayed(const Duration(seconds: 10));
+          return;
         case 'reset':
           return (await res.detachSocket(writeHeaders: false)).destroy();
         case '429':
