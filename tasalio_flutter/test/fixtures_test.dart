@@ -2,15 +2,22 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tasalio_flutter/src/client.dart' show detectRelease;
 import 'package:tasalio_flutter/src/data.dart';
+import 'package:tasalio_flutter/src/queue.dart';
+import 'package:tasalio_flutter/src/stack.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
 Map<String, dynamic> load(String name) => jsonDecode(File(name).readAsStringSync()) as Map<String, dynamic>;
 final skipped = (load('../tasalio-spec.json')['skipped'] as Map).cast<String, String>();
 final capabilities = (load('../tasalio-spec.json')['capabilities'] as List).cast<String>();
 List<Map<String, dynamic>> cases(String file, String key) => (load('../spec/fixtures/$file.json')[key] as List).cast<Map<String, dynamic>>();
+const key = 'tsl_pk_test';
+const secret = 'paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc';
 
 class Wire {
   Wire(this.endpoint, this.kind, this.value);
@@ -27,6 +34,7 @@ class Ingest {
   final requests = <({String path, Map json})>[];
   final wire = <Wire>[];
   final reports = <Map>[];
+  final bodies = <String>[];
   var unreachable = false;
 
   Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
@@ -35,7 +43,8 @@ class Ingest {
     }
     if (unreachable) await Completer<void>().future;
     final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
-    final json = jsonDecode(utf8.decode(raw)) as Map;
+    bodies.add(utf8.decode(raw));
+    final json = jsonDecode(bodies.last) as Map;
     final path = url.path;
     requests.add((path: path, json: json));
     void push(String kind, Object? list) => wire.addAll([for (final v in (list as List? ?? const [])) Wire(path, kind, v as Map)]);
@@ -48,6 +57,7 @@ class Ingest {
     }
     final i = respond.indexWhere((r) => r['endpoint'] == null || r['endpoint'] == path);
     final r = i >= 0 ? respond.removeAt(i) as Map : {'status': 202, 'body': {'received': 1, 'rejected': 0, 'errors': []}};
+    if (r['status'] == 0) throw TimeoutException('no answer');
     final answer = {for (final MapEntry(:key, :value) in ((r['headers'] as Map?) ?? const {}).entries) '$key'.toLowerCase(): '$value'};
     return (status: r['status'] as int, headers: answer, body: r['body'] == null ? '' : jsonEncode(r['body']));
   }
@@ -57,6 +67,80 @@ class Ingest {
         if (endpoint != '/v1/batch') return true;
         return (r.json['batch'] as List).length + (r.json['identify'] as List).length > 0;
       }).length;
+}
+
+/// The runner's clock for `advance`: a timer made inside [run] waits for it, and so does the SDK's monotonic clock.
+/// Nothing else moves it, so only `advance` fires a hold, a backoff or the sender's timers.
+class FakeClock {
+  final _base = mono();
+  var _now = 0;
+  final _timers = <_FakeTimer>[];
+
+  int read() => _base + _now;
+
+  Future<T> run<T>(Future<T> Function() body) async {
+    final real = mono;
+    mono = read;
+    try {
+      return await runZoned(body,
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, d, f) =>
+                d <= Duration.zero ? parent.createTimer(zone, d, f) : _add(d, null, zone.bindCallback(f)),
+            createPeriodicTimer: (self, parent, zone, d, f) => _add(d, zone.bindUnaryCallback(f), null),
+          ));
+    } finally {
+      mono = real;
+    }
+  }
+
+  _FakeTimer _add(Duration d, void Function(Timer)? periodic, void Function()? once) {
+    final t = _FakeTimer(this, _now + d.inMilliseconds, d.inMilliseconds, periodic, once);
+    _timers.add(t);
+    return t;
+  }
+
+  Future<void> advance(int ms) async {
+    final end = _now + ms;
+    for (;;) {
+      final due = _timers.where((t) => t.at <= end).toList()..sort((a, b) => a.at.compareTo(b.at));
+      if (due.isEmpty) break;
+      final t = due.first;
+      _now = max(_now, t.at);
+      t.fire();
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+    _now = end;
+  }
+}
+
+class _FakeTimer implements Timer {
+  _FakeTimer(this._clock, this.at, this._every, this._periodic, this._once);
+  final FakeClock _clock;
+  int at;
+  final int _every;
+  final void Function(Timer)? _periodic;
+  final void Function()? _once;
+  @override
+  var tick = 0;
+
+  void fire() {
+    tick++;
+    if (_periodic == null) {
+      _clock._timers.remove(this);
+      _once!();
+    } else {
+      at += max(1, _every);
+      _periodic(this);
+    }
+  }
+
+  @override
+  bool get isActive => _clock._timers.contains(this);
+
+  @override
+  void cancel() => _clock._timers.remove(this);
 }
 
 bool empty(Object? v) => v == null || v == '' || (v is List && v.isEmpty) || (v is Map && v.isEmpty);
@@ -109,8 +193,33 @@ void check(Map ex, Ingest ingest, List<String> logged, Directory dir) {
   }
   for (final r in (ex['report'] as List? ?? const []).cast<Map>()) {
     final sum = ingest.reports.where((x) => x['reason'] == r['reason'] && x['category'] == r['category']).fold<num>(0, (s, x) => s + (x['quantity'] as num));
-    expect(sum, r['quantity'], reason: 'report ${jsonEncode(r)} in ${jsonEncode(ingest.reports)}');
+    expect(sum, r['quantity'] ?? greaterThan(0), reason: 'report ${jsonEncode(r)} in ${jsonEncode(ingest.reports)}');
   }
+  for (final MapEntry(:key, :value) in ((ex['itemCount'] as Map?) ?? const {}).entries) {
+    expect(ingest.wire.where((w) => w.endpoint == key && w.kind == 'item').length, value, reason: 'itemCount $key');
+  }
+  for (final s in (ex['neverSent'] as List? ?? const []).cast<String>()) {
+    for (final body in ingest.bodies) {
+      expect(body.contains(s.replaceAll(r'$key', key)), false, reason: 'neverSent $s in ${body.length > 2000 ? body.substring(0, 2000) : body}');
+    }
+  }
+  if (ex['strictJson'] == true) {
+    for (final body in ingest.bodies) {
+      final bare = body.replaceAll(RegExp(r'"(?:[^"\\]|\\.)*"'), '""');
+      expect(RegExp(r'NaN|Infinity').hasMatch(bare), false, reason: 'strict JSON: $bare');
+      expect(RegExp(r'\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f])', caseSensitive: false).hasMatch(body), false, reason: 'a lone surrogate was sent');
+    }
+  }
+  if (ex['maxStringBytes'] case final int max) {
+    void walk(Object? v) {
+      if (v is String) expect(bytes(v), lessThanOrEqualTo(max), reason: v);
+      if (v is Map) v.values.forEach(walk);
+      if (v is List) v.forEach(walk);
+    }
+
+    ingest.wire.where((w) => w.endpoint == '/v1/batch').forEach((w) => walk(w.value));
+  }
+  if (ex['sideEffects'] case final int n) expect(sideEffects, n, reason: 'the app\'s code ran while its data was read');
   final want = ex['logged'];
   if (want is List) {
     for (final level in want) {
@@ -152,6 +261,35 @@ class SelfReplicating {
   SelfReplicating toJson() => SelfReplicating();
 }
 
+var sideEffects = 0;
+
+/// Every hook a Dart object has counts a call.
+class SideEffect {
+  String get label => '${++sideEffects}';
+  Map<String, Object?> toJson() => {'n': ++sideEffects};
+  @override
+  String toString() => '${++sideEffects}';
+  @override
+  int get hashCode => ++sideEffects;
+  @override
+  bool operator ==(Object other) => ++sideEffects < 0;
+  @override
+  Type get runtimeType {
+    sideEffects++;
+    return SideEffect;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => ++sideEffects;
+}
+
+/// An error and the stack it is reported with.
+class Stacked {
+  Stacked(this.error, this.stack);
+  final Object error;
+  final StackTrace stack;
+}
+
 Object? hostile(String kind) {
   switch (kind) {
     case 'cycle':
@@ -180,18 +318,23 @@ Object? hostile(String kind) {
       return <String, Object?>{};
     case 'list_of_null':
       return [null];
+    case 'side_effect':
+      return SideEffect();
+    case 'huge_stack':
+      return Stacked(Exception('huge'), StackTrace.fromString('#0      ${'x' * (10 << 20)} (package:shop/cart.dart:1:1)'));
   }
   return null;
 }
 
-/// `error(m)`, `props(n)` and `hostile(kind)` in fixture args.
+/// `error(m)`, `props(n)`, `hostile(kind)`, `repeat(s,n)` and `$key` in fixture args.
 Object? render(Object? v) {
   if (v is String) {
+    String fill(String s) => s.replaceAllMapped(RegExp(r'repeat\(([^,)]*),(\d+)\)'), (m) => m[1]! * int.parse(m[2]!)).replaceAll(r'$key', key);
     final m = RegExp(r'^(error|props|hostile)\((.*)\)$', dotAll: true).firstMatch(v);
-    if (m?[1] == 'error') return Exception(m![2]);
+    if (m?[1] == 'error') return Exception(fill(m![2]!));
     if (m?[1] == 'props') return {for (var i = 0; i < int.parse(m![2]!); i++) 'p$i': 'v$i'};
     if (m?[1] == 'hostile') return hostile(m![2]!);
-    return v;
+    return fill(v);
   }
   if (v is List) return v.map(render).toList();
   if (v is Map) return <String, Object?>{for (final e in v.entries) '${e.key}': render(e.value)};
@@ -204,10 +347,31 @@ Map<String, Object?>? map(Object? v) => v is Map<String, Object?> ? v : null;
 Map readable(Object? v) => v is Map && v is! ThrowingMap ? v : const {};
 
 TasalioOptions options(Map o, Ingest ingest, List<String> logged) {
-  final throws = o['hooks'] == 'allThrow';
+  final hooks = o['hooks'];
+  final throws = hooks == 'allThrow';
   Map<String, Object?>? fail(Map<String, Object?> _) => throw StateError('hook');
+  Map<String, Object?>? reenter(Map<String, Object?> e) {
+    Tasalio.track('from a hook');
+    Tasalio.captureMessage('from a hook');
+    Tasalio.flush();
+    return e;
+  }
+
+  final TasalioHook? send = switch (hooks) {
+    'allThrow' => fail,
+    'reentrant' => reenter,
+    'addSecret' => (e) => {...e, 'exceptions': [{...(e['exceptions'] as List).first as Map, 'value': secret}, ...(e['exceptions'] as List).skip(1)]},
+    _ => null,
+  };
+  final TasalioHook? track = switch (hooks) {
+    'allThrow' => fail,
+    'reentrant' => reenter,
+    'addSecret' => (e) => {...e, 'payload': {...e['payload'] as Map, 'note': secret}},
+    'poisonProperty' => (e) => e['name'] == 'poison' ? {...e, 'poison': BigInt.one} : e,
+    _ => null,
+  };
   return TasalioOptions(
-    key: o.containsKey('key') ? o['key'] as String? : 'tsl_pk_test',
+    key: o.containsKey('key') ? o['key'] as String? : key,
     host: 'https://ingest.test',
     enabled: o['enabled'] as bool? ?? true,
     transport: o['transport'] == 'throws' ? (_, _, _, _) => throw StateError('transport') : ingest.client,
@@ -215,20 +379,29 @@ TasalioOptions options(Map o, Ingest ingest, List<String> logged) {
     consent: TasalioConsent.values.byName(o['consent'] as String? ?? 'granted'),
     cookielessMode: const {'always': TasalioCookieless.always, 'never': TasalioCookieless.never}[o['cookielessMode']] ?? TasalioCookieless.onReject,
     eventSampleRate: (o['eventSampleRate'] as num?)?.toDouble(),
+    release: o['release'] as String?,
     shutdownTimeoutMs: o['shutdownTimeoutMs'] as int? ?? 2000,
-    beforeSend: throws ? fail : null,
+    maxBatchSize: o['maxBatchSize'] as int? ?? 50,
+    redactValues: (o['redactValues'] as List?)?.cast<String>() ?? const [],
+    beforeSend: send,
     beforeBreadcrumb: throws ? fail : null,
-    beforeTrack: throws ? fail : (o['hooks'] == 'poisonProperty' ? (e) => e['name'] == 'poison' ? {...e, 'poison': BigInt.one} : e : null),
+    beforeTrack: track,
     defaultIntegrations: false,
   );
 }
+
+/// The fake clock of a scenario that has an `advance` step.
+FakeClock? clock;
+
+/// A cold start of the app, `{version, build, storage}`: the scenario's test sets it up.
+late Future<void> Function(Map app) launch;
 
 dynamic call(Map step, List args, Future<Object?> Function(List steps) nested, {TasalioScope? scope}) {
   Object? a(int i) => i < args.length ? args[i] : null;
   final s = scope;
   switch (step['do']) {
     case 'track':
-      return Tasalio.track(text(a(0)), map(a(1)));
+      return Tasalio.track(text(a(0)), map(a(1)), readable(a(2))['eventId'] as String?);
     case 'identify':
       return Tasalio.identify(a(0) is int ? a(0)! : text(a(0)), set: map(a(1)), setOnce: map(a(2)));
     case 'setUser':
@@ -257,7 +430,13 @@ dynamic call(Map step, List args, Future<Object?> Function(List steps) nested, {
       return (s?.addBreadcrumb ?? Tasalio.addBreadcrumb)(message: c.isEmpty ? text(a(0)) : '${c['message']}', data: map(c['data']));
     case 'captureException':
       final h = readable(a(1));
-      return Tasalio.captureException(a(0), handled: h['handled'] != false, context: map(h['context']));
+      final e = a(0);
+      return Tasalio.captureException(e is Stacked ? e.error : e,
+          stackTrace: e is Stacked ? e.stack : null,
+          handled: h['handled'] != false,
+          context: map(h['context']),
+          tags: (h['tags'] as Map?)?.map((k, v) => MapEntry('$k', v as Object)),
+          eventId: h['eventId'] as String?);
     case 'captureMessage':
       return Tasalio.captureMessage(text(a(0)), handled: readable(a(1))['handled'] != false);
     case 'withScope':
@@ -278,6 +457,10 @@ dynamic call(Map step, List args, Future<Object?> Function(List steps) nested, {
       return Tasalio.optIn();
     case 'optOut':
       return Tasalio.optOut();
+    case 'launch':
+      return launch(readable(a(0)));
+    case 'openDeepLink':
+      return Tasalio.deepLink(text(a(0)));
   }
   return null; // a method this SDK does not have: page, enterScope, scopeFromRequest, addPendingWork, flushIfServerless
 }
@@ -294,6 +477,9 @@ Future<Object?> run(List steps, Map<String, Future<Object?>?> state) async {
       case 'yield':
         await Future<void>.delayed(Duration.zero);
         continue;
+      case 'advance':
+        await clock!.advance((step['args'] as List).first as int);
+        continue;
       case 'awaitClose':
         final out = await state['closing'];
         if (step.containsKey('returns')) expect(out, step['returns']);
@@ -309,9 +495,10 @@ Future<Object?> run(List steps, Map<String, Future<Object?>?> state) async {
     }
     Object? out;
     Object? threw;
+    final args = render(step['args'] ?? []) as List;
     final watch = Stopwatch()..start();
     try {
-      final pending = call(step, render(step['args'] ?? []) as List, (s) => run(s, state));
+      final pending = call(step, args, (s) => run(s, state));
       if (step['do'] == 'close' && step['await'] == false) {
         state['closing'] = pending;
         continue;
@@ -332,7 +519,7 @@ Future<Object?> run(List steps, Map<String, Future<Object?>?> state) async {
 }
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
   setUp(() {
     dir = Directory.systemTemp.createTempSync('tasalio');
@@ -344,7 +531,7 @@ void main() {
   });
 
   final all = [
-    for (final f in ['scenarios', 'consent', 'config']) ...cases(f, 'scenarios'),
+    for (final f in ['scenarios', 'consent', 'config', 'redaction']) ...cases(f, 'scenarios'),
     ...cases('hostile', 'cases'),
   ].where((s) => capabilities.contains(s['capability']));
   for (final s in all) {
@@ -354,11 +541,34 @@ void main() {
       final served = min == null ? config : {...config!, 'min_sdk_version': {'tasalio-flutter': min[r'$lib']}};
       final ingest = Ingest(s['respond'] as List?, served, s['configStatus'] as int? ?? 200);
       final o = render(s['options'] ?? {}) as Map;
-      ingest.unreachable = o[r'$runtime'] == 'unreachableHost';
+      // A transport stands for the whole request, name resolution included.
+      ingest.unreachable = const ['unreachableHost', 'unresolvableHost'].contains(o[r'$runtime']);
       final logged = <String>[];
-      await Tasalio.init(options: options(o, ingest, logged)).ready;
-      await run(s['steps'] as List, {});
-      await Tasalio.client!.save();
+      sideEffects = 0;
+      launch = (app) async {
+        await Tasalio.close(0);
+        if (app['storage'] == 'fresh' || app['storage'] == 'unreadable') {
+          for (final f in dir.listSync()) {
+            f.deleteSync(recursive: true);
+          }
+        }
+        if (app['storage'] == 'unreadable') Directory('${dir.path}/tasalio.json').createSync();
+        if (binding.lifecycleState != AppLifecycleState.resumed) binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final c = Tasalio.init(options: options({...o, 'release': '${app['version']}+${app['build']}'}, ingest, logged));
+        await c.ready;
+        c.use(TasalioIntegration.lifecycle());
+      };
+      Future<void> scenario() async {
+        if (!(s['steps'] as List).any((step) => (step as Map)['do'] == 'launch')) await Tasalio.init(options: options(o, ingest, logged)).ready;
+        // An app has no page URL: its screen name is the string of that length it sends with every event.
+        if (o[r'$runtime'] == 'longUrl') Tasalio.screen('/${'p' * 600}');
+        await run(s['steps'] as List, {});
+        await Tasalio.client!.save();
+      }
+
+      final advancing = jsonEncode(s['steps']).contains('"do":"advance"');
+      clock = advancing ? FakeClock() : null;
+      await (clock?.run(scenario) ?? scenario());
       check((s['expect'] as Map?) ?? const {}, ingest, logged, dir);
     });
   }
@@ -389,14 +599,68 @@ void main() {
   });
 
   group('privacy.json', () {
+    Pattern entry(String e) {
+      final m = RegExp(r'^/(.+)/([a-z]*)$').firstMatch(e);
+      return m == null ? e : RegExp(m[1]!, caseSensitive: !m[2]!.contains('i'));
+    }
+
+    final run = <String, Object? Function(String, Map)>{
+      'url': (s, _) => reduceUrl(s),
+      'page': (s, _) => reduceUrl(s, page: true),
+      'screen': (s, _) => reduceScreen(s),
+      'text': (s, c) => redactText(s, (c['redactValues'] as List?)?.cast<String>() ?? const []),
+      'key': (s, c) => sensitive(s, [for (final e in c['redactedKeys'] as List) entry(e as String)]),
+    };
     for (final c in cases('privacy', 'cases').where((c) => capabilities.contains(c['capability']))) {
-      test(c['name'], () => expect(reduceUrl(c['in'] as String), c['out']));
+      test(c['name'], () => expect(run[c['kind']]!(c['in'] as String, c), c['out'] ?? c['filtered']));
     }
   });
 
-  test('stacks.json cases are listed as skipped', () {
-    for (final c in cases('stacks', 'cases')) {
-      expect(skipped, contains(c['name']));
+  group('responses.json', () {
+    // A row with a `fault` is played against a socket that misbehaves that way, in test/faults_test.dart.
+    for (final c in cases('responses', 'cases').where((c) => c['fault'] == null)) {
+      test(c['name'], () {
+        final want = {...c, ...?(c['client'] as Map?)};
+        final h = {
+          for (final MapEntry(:key, :value) in ((c['headers'] as Map?) ?? const {}).entries)
+            '$key'.toLowerCase(): '$value'.replaceAllMapped(
+                RegExp(r'^<<now\+(\d+)s as HTTP-date>>$'), (m) => HttpDate.format(DateTime.now().add(Duration(seconds: int.parse(m[1]!))))),
+        };
+        final d = decide(c['status'] as int, c['body'], retryAfter(h['retry-after']), h['x-ratelimit-categories'] ?? '', isHtml(h['content-type']));
+        expect(d.action, want['action']);
+        if (want['wait'] case final int wait) expect(d.wait, wait);
+        if (want['wait'] == 'escalating') expect(d.wait, 0);
+        expect(d.network, want['wait'] == 'network');
+        if (c['categories'] != null) expect(held(c['endpoint'] == '/v1/errors' ? const ['error'] : const ['event', 'identify'], d.categories), c['categories']);
+        if (c['billing'] != null) expect(d.billing, c['billing']);
+      });
     }
+  });
+
+  group('release.json', () {
+    for (final c in cases('release', 'cases')) {
+      test(c['name'], () {
+        final env = (c['env'] as Map).cast<String, String>();
+        expect(detectRelease((c['options'] as Map?)?['release'] as String?, (name) => env[name]), c['release']);
+      });
+    }
+  });
+
+  group('stacks.json', () {
+    for (final c in cases('stacks', 'cases')) {
+      test(c['name'], skip: skipped[c['name']], () {
+        final parsed = parseStack(c['stack'] as String, (include: {}, exclude: {}));
+        expect(parsed.frames, c['frames']);
+        expect(parsed.image, c['image']);
+      });
+    }
+  });
+
+  test('every skipped case names a case of the fixtures', () {
+    final names = {
+      for (final f in ['scenarios', 'consent', 'config', 'redaction']) ...cases(f, 'scenarios').map((c) => c['name']),
+      for (final f in ['hostile', 'stacks']) ...cases(f, 'cases').map((c) => c['name']),
+    };
+    expect(skipped.keys.where((k) => !names.contains(k)), isEmpty);
   });
 }

@@ -39,10 +39,14 @@ class TasalioOptions {
     this.flushAt = 20,
     this.flushIntervalMs = 5000,
     this.maxQueueSize = 1000,
+    this.maxQueueBytes = 1048576,
+    this.maxBatchSize = 50,
+    this.maxErrorsPerMinute = 100,
     this.requestTimeoutMs = 10000,
     this.shutdownTimeoutMs = 2000,
     this.sendDefaultPii = false,
     this.redactedKeys = const [],
+    this.redactValues = const [],
     this.ignoreErrors = const [],
     this.beforeSend,
     this.beforeTrack,
@@ -75,7 +79,7 @@ class TasalioOptions {
   final bool debug;
 
   /// Default: `TASALIO_RELEASE`, else `<version>+<build number>` from the `FLUTTER_BUILD_NAME` and
-  /// `FLUTTER_BUILD_NUMBER` defines (Flutter 3.47 and later), else a Linux bundle's `version.json`, else the CI
+  /// `FLUTTER_BUILD_NUMBER` defines where the build passes them, else a Linux bundle's `version.json`, else the CI
   /// variables of spec section 23 where the app can read them.
   final String? release;
 
@@ -97,6 +101,17 @@ class TasalioOptions {
   final int flushAt;
   final int flushIntervalMs;
   final int maxQueueSize;
+
+  /// Bytes of unsent records kept, in memory and in storage: the oldest event goes first, an error last.
+  final int maxQueueBytes;
+
+  /// Records in one request. Halved after a timeout or a reset, back to this after an accepted request.
+  final int maxBatchSize;
+
+  /// Occurrences of one error sent in a minute; the rest are counted and dropped.
+  final int maxErrorsPerMinute;
+
+  /// One deadline for a whole request: connecting, compression, the upload and the response.
   final int requestTimeoutMs;
 
   /// The whole budget of `close()`.
@@ -105,8 +120,12 @@ class TasalioOptions {
   /// Accepted for parity with the other SDKs; the app sends no IPs, cookies or bodies either way.
   final bool sendDefaultPii;
 
-  /// Added to the built-in list of keys whose values become `[Filtered]`.
-  final List<String> redactedKeys;
+  /// Added to the built-in list of keys whose values become `[Filtered]`. A string is words (`'customer ref'`
+  /// matches `customerRef` and `customer_ref`); a `RegExp` is matched against the key as written.
+  final List<Pattern> redactedKeys;
+
+  /// Strings of 8 bytes or more that become `[Filtered]` wherever they appear in what is sent.
+  final List<String> redactValues;
 
   /// Substrings or `RegExp`s matched against an error's type and message.
   final List<Pattern> ignoreErrors;

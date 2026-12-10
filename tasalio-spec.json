@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.4.0",
+  "spec": "1.5.0",
   "lib": "tasalio-flutter",
   "runtimes": [
     "mobile"
@@ -8,6 +8,7 @@
   "capabilities": [
     "common",
     "browser",
+    "mobile",
     "consent",
     "config"
   ],
@@ -31,6 +32,7 @@
     "ignoreErrors holding a null does not reach the host's requests": "Dart checks types at compile time: TasalioOptions is a typed class, so it cannot be null or hold a null in a List<String> or List<Pattern>",
     "redactedKeys holding a null does not reach the host's requests": "Dart checks types at compile time: TasalioOptions is a typed class, so it cannot be null or hold a null in a List<String> or List<Pattern>",
     "host functions behind the SDK's wrappers keep their behaviour": "fetch, XHR, console and history are JavaScript globals; test/sdk_test.dart checks the Dart ones: TasalioHttpClient, FlutterError.onError and PlatformDispatcher.onError",
-    "globals that cannot be patched": "Dart has no frozen globals: FlutterError.onError and PlatformDispatcher.onError are plain setters"
+    "globals that cannot be patched": "Dart has no frozen globals: FlutterError.onError and PlatformDispatcher.onError are plain setters",
+    "optIn with cookielessMode never sends the landing page view once": "A mobile app has no page view to hold: its first screen is sent by the app's navigation, after the decision"
   }
 }

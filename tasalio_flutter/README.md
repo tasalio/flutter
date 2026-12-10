@@ -51,11 +51,14 @@ GoRouter(observers: [TasalioNavigatorObserver()], routes: [...]);
 
 - **Errors:** `FlutterError.onError` (build, layout, paint) and `PlatformDispatcher.onError`, chained to the handlers already there, which keep working. Each error carries its cause chain (`AsyncError`, every `ParallelWaitError` failure, a `cause` or `error` getter such as `DioException`'s), Flutter's own description of what went wrong, breadcrumbs, tags and the current screen. Every package's frames count as your code except Flutter's and Tasalio's; `inAppExcludes` takes more out. On the web, where `PlatformDispatcher.onError` misses async errors, `appRunner` runs in a guarded zone.
 - **Other isolates:** `final stop = Tasalio.watchIsolate(isolate);` reports its uncaught errors until it exits. Tasalio calls made inside another isolate do nothing: report from the root isolate.
-- **Screens:** a `$screen` per named page route. The name is `$route` on everything after it. A name starting with `/` is reduced like a URL path: its query and fragment go, and each id, email or token segment becomes `*`. Dialogs, unnamed routes and navigation while the app is in the background are left out. `TasalioNavigatorObserver(nameExtractor: ..., routeFilter: ...)` changes both.
+- **Screens:** a `$screen` per named page route. The name is `$route` on everything after it. A name that is a path or a link is reduced like a page URL: its query and fragment go, its campaign parameters (`utm_source` and the like) go in the event's context, and each email or token segment becomes `*`, while short ids such as `/users/42` stay. Dialogs, unnamed routes and navigation while the app is in the background are left out. `TasalioNavigatorObserver(nameExtractor: ..., routeFilter: ...)` changes both.
 - **Lifecycle:** `$app_open` (with `$from_background`) once the app is shown, and `$app_background` when it is hidden, on every platform. Losing focus or going away saves and sends the queue. An engine that never shows a screen, such as a push-message handler's, sends neither.
+- **Installs and updates:** `$app_install` on the first launch ever, and `$app_update` with `$previous_version` and `$previous_build` on the first launch of a new version. A launch whose storage cannot be read sends neither, since it cannot tell a new install from an old one.
+- **Deep links:** `$deep_link` with `$url` reduced like a screen path, its campaign parameters in the context, for each link Flutter routes to the app. For links a plugin such as `app_links` hands you, call `Tasalio.deepLink(uri.toString())`.
 - **Sessions:** a new session at each cold start, kept across the background for 30 minutes of inactivity, 24 hours at most.
-- **Device:** OS, OS version, model, screen size, locale, time zone and app version and build, from `dart:io`, the engine, libc and CoreFoundation, with no plugin.
-- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. `TasalioHttpClient()` from `tasalio_http` does it for `package:http`, `TasalioDioInterceptor()` from `tasalio_dio` for dio; both leave a breadcrumb per request.
+- **Device:** OS, OS version, model, screen size, locale, time zone and app version and build, from `dart:io`, the engine, libc and CoreFoundation, with no plugin. They are read again when the locale or the screen size changes and on each return to the app.
+- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. A request that sets its own `traceparent` keeps it. `TasalioHttpClient()` from `tasalio_http` does it for `package:http`, `TasalioDioInterceptor()` from `tasalio_dio` for dio; both leave a breadcrumb per request, its URL without userinfo, query and fragment and with ids and tokens as `*`.
+- **Privacy:** every string sent passes the value patterns Tasalio's server runs (private keys, URL passwords, secret query parameters, `key=value` secrets, JWTs, provider API keys, `Bearer` credentials, card numbers and IBANs), and every value under a key like `password`, `token` or `cookie` is `[Filtered]`, after your `before*` hooks and before anything is cut. An object the SDK does not know is sent as its type name: its `toString`, `toJson` and getters never run.
 
 ```dart
 Tasalio.init(
@@ -67,11 +70,13 @@ final client = TasalioHttpClient();
 
 ## Offline and storage
 
-Records wait on the device until a send works, across restarts, for up to 7 days: each one is a file of its own under `tasalio_queue/` in the app support folder, written when it is made, so an uncaught error is on disk before the app can die. Identity (`tsl_did`, `tsl_uid`, `tsl_props`, `tsl_consent`) is in `tasalio.json` beside it. The queue holds at most `maxQueueSize` records and 5 MiB; when it is full, events go first and errors last. On the web both live in `localStorage` (1 MiB for the queue).
+Records wait on the device until a send works, across restarts, for up to 7 days: each one is a file of its own under `tasalio_queue/` in the app support folder, written when it is made and never rewritten, and an unhandled error is on disk before its capture returns, so the next launch sends it. Identity (`tsl_did`, `tsl_uid`, `tsl_props`, `tsl_consent`, `tsl_app`) is in `tasalio.json` beside it. The queue holds at most `maxQueueSize` records and `maxQueueBytes`; when it is full, events go first and errors last. On the web each record is a `localStorage` entry of its own.
 
-One engine owns the folder at a time. A second one in the same app (add-to-app, a push-message or `workmanager` handler) or a second copy of a desktop app reads the identity, keeps its own records in memory and writes nothing, so it can never overwrite the first. Storage that cannot be read (a phone not yet unlocked, a full disk) is never written over: that launch keeps everything in memory.
+The SDK's files are left out of backups: on Android they live in `no_backup/`, on iOS and macOS they are marked excluded, so a phone restored from a backup never shares a device id or sends an old queue again.
 
-A 429 or a monthly cap holds what the server named until it says so, even across a return to the foreground; a failed connection never uses up a record's retries.
+One engine owns the folder at a time. A second one in the same app (add-to-app, a push-message or `workmanager` handler) or a second copy of a desktop app reads the identity, keeps its own records in memory and writes nothing, so it can never overwrite the first. Storage that cannot be read is never taken for an empty one: that launch makes up no device id, writes nothing and announces no install. A launch in the background before the phone's first unlock holds its calls until the app is opened and storage can be read.
+
+A 429 or a monthly cap holds what the server named until it says so, even across a return to the foreground; a failed connection never uses up a record's retries. A batch that times out is halved for the next request. A captive portal's page or a redirect keeps the queue until the network changes.
 
 ## Options
 
@@ -88,9 +93,12 @@ Every option is on `TasalioOptions`. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENV
 | `errors`, `events` | `true` | Turn one off |
 | `errorSampleRate`, `eventSampleRate`, `tracesSampleRate` | `1` | Events sample per person, errors per occurrence |
 | `flushAt`, `flushIntervalMs` | `20`, `5000` | A send when either is reached; errors go at once |
-| `maxQueueSize` | `1000` | Records kept while offline |
+| `maxQueueSize`, `maxQueueBytes` | `1000`, 1 MiB | Records kept while offline |
+| `maxBatchSize` | `50` | Records in one request; halved after a timeout or a reset |
+| `maxErrorsPerMinute` | `100` | Occurrences of one error sent in a minute; the rest are counted |
 | `requestTimeoutMs`, `shutdownTimeoutMs` | `10000`, `2000` | One deadline per request; the whole budget of `close()` |
-| `redactedKeys` | `[]` | Added to the keys always sent as `[Filtered]` (password, token, cookie and the like) |
+| `redactedKeys` | `[]` | Added to the keys always sent as `[Filtered]` (password, token, cookie and the like): a string is words, `'customer ref'` matches `customerRef`; a `RegExp` matches the key as written |
+| `redactValues` | `[]` | Strings of 8 bytes or more that become `[Filtered]` wherever they appear |
 | `ignoreErrors` | `[]` | Strings or `RegExp`s matched against an error's type and message |
 | `beforeSend`, `beforeTrack`, `beforeBreadcrumb` | none | Change a record or return `null` to drop it |
 | `integrations`, `defaultIntegrations` | `[]`, `true` | `false` drops the error handlers and lifecycle events |
@@ -104,7 +112,7 @@ Every option is on `TasalioOptions`. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENV
 | `sendDefaultPii` | `false` | The app sends no IPs, cookies or bodies either way |
 | `transport` | `dart:io` or `fetch` | Sends each request to ingest |
 
-**Release.** Unset, it is `TASALIO_RELEASE`, else `<version>+<build number>` from your pubspec, which Flutter 3.47 and later compile in as `FLUTTER_BUILD_NAME` and `FLUTTER_BUILD_NUMBER` (a Linux bundle's `version.json` on older Flutter), else the CI variables `GITHUB_SHA` and the like where the app can read them. On older Flutter for mobile, pass it: `flutter build apk --dart-define=TASALIO_RELEASE=1.4.0+12`. It must match the name your symbol and source map uploads use.
+**Release.** Unset, it is `TASALIO_RELEASE`, else `<version>+<build number>` from the `FLUTTER_BUILD_NAME` and `FLUTTER_BUILD_NUMBER` defines where your build passes them (a Linux bundle's `version.json` otherwise), else the CI variables `GITHUB_SHA` and the like where the app can read them. On mobile, pass it: `flutter build apk --dart-define=TASALIO_RELEASE=1.4.0+12`. It must match the name your symbol and source map uploads use.
 
 ## Consent
 
@@ -125,7 +133,12 @@ Records go in batches every 5 seconds or 20 records. `await Tasalio.flush()` sen
 
 ## Obfuscated builds
 
-With `--split-debug-info` (and `--obfuscate`), Dart prints addresses instead of names. Each frame is sent with its `instruction_addr` and the build id, the error with the build's image (`build_id`, `isolate_dso_base`, arch), and the raw text is kept, so nothing is lost; known types such as `StateError` or `PlatformException` keep their names. Turning addresses back into names needs the uploaded symbols, which Tasalio does not read yet.
+With `--split-debug-info` (and `--obfuscate`), Dart prints addresses instead of names. Each frame is sent with its `instruction_addr` and `debug_id` (the build id), the error with the build's image (`debug_id`, `image_addr`, arch), and the raw text is kept, so nothing is lost; known types such as `StateError` or `PlatformException` keep their names. Upload the symbol files of each build and Tasalio turns the addresses back into functions, files and lines:
+
+```sh
+flutter build apk --obfuscate --split-debug-info=build/symbols
+npx @tasalio/cli symbols upload build/symbols --release 1.4.0+12
+```
 
 ## Overhead
 
@@ -148,5 +161,4 @@ Flutter stable releases of the last 12 months, Flutter 3.38 / Dart 3.10 and newe
 ## Not supported yet
 
 - Native crashes: NDK crashes on Android and signals on iOS. Dart errors are caught; a crash in platform code is not.
-- Turning `--split-debug-info` addresses and obfuscated names back into code.
 - Session replay.

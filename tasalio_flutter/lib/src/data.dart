@@ -23,7 +23,13 @@ const maxTags = 32;
 const maxTraitValue = 255;
 const maxTraitKey = 128;
 const maxTraits = 100;
+const maxTagValue = 200;
+const maxCrumbString = 1024;
 const maxAge = Duration(days: 7);
+
+/// A string is cut to its limit plus this, redacted, then cut to its limit, so a secret that straddles the limit
+/// is still seen whole (spec section 19.3).
+const slack = 1024;
 
 const blockedIds = {
   'anonymous', 'guest', 'distinct_id', 'distinctid', 'device_id', 'deviceid', 'user_id', 'userid', 'id', //
@@ -42,11 +48,42 @@ const denyMessages = [
   'Non-Error exception captured',
 ];
 const sensitiveKeys = [
-  'password', 'passwd', 'pwd', 'secret', 'token', 'auth', 'authorization', 'api key', 'apikey', 'private key', //
+  'password', 'passwd', 'pwd', 'passphrase', 'secret', 'token', 'auth', 'authorization', 'api key', 'apikey', 'private key', //
   'jwt', 'bearer', 'session', 'session id', 'sessionid', 'sid', 'cookie', 'set cookie', 'csrf', 'xsrf', //
-  'credential', 'credentials', 'card number', 'cvv', 'ssn', 'iban',
+  'credential', 'credentials', 'signature', 'dsn', 'connection string', 'card number', 'cvv', 'cvc', 'pin', 'otp', 'ssn', 'iban',
 ];
+const campaignParams = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content'];
 const filtered = '[Filtered]';
+const redactMinBytes = 8;
+
+/// contracts/redact-patterns.json, in its order: the pattern, what a match becomes, and the check it must pass.
+final redactPatterns = <(RegExp, String, String?)>[
+  (RegExp(r'-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----|[\s\S]*$)'), '[Filtered]', null),
+  (RegExp(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@'), r'$1[Filtered]@', null),
+  (
+    RegExp(r'''([?&#;][^=&#\s]*(?:token|passw|pwd|secret|api[_-]?key|access[_-]?key|signature|credential|auth)[^=&#\s]*=|[?&#;](?:sig|key|code)=)[^&#\s"'<>]+''',
+        caseSensitive: false),
+    r'$1[Filtered]',
+    null,
+  ),
+  (
+    RegExp(
+        r'''([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|token|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*["']?)([^\s"',;&{}\[][^\s"',;&{}]{3,})''',
+        caseSensitive: false),
+    r'$1[Filtered]',
+    null,
+  ),
+  (RegExp(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?'), '[Filtered]', null),
+  (
+    RegExp(
+        r'\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|[a-z]{3}_sk_[A-Za-z0-9]{10,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{10,}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}|npm_[A-Za-z0-9]{36}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})'),
+    '[Filtered]',
+    null,
+  ),
+  (RegExp(r'\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})', caseSensitive: false), r'$1 [Filtered]', 'credential'),
+  (RegExp(r'\b[2-6](?:[ -]?[0-9]){12,18}\b'), '[Filtered]', 'luhn'),
+  (RegExp(r'\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]){11,30}\b'), '[Filtered]', 'iban_mod97'),
+];
 
 final Random _random = () {
   try {
@@ -65,6 +102,12 @@ String uuid() {
 }
 
 int nowMs() => DateTime.now().millisecondsSinceEpoch;
+
+final _clock = Stopwatch()..start();
+
+/// Milliseconds on a clock that never goes back, for holds, backoff, rate valves and durations. The fixture runner
+/// moves it with its own timers.
+int Function() mono = () => _clock.elapsedMilliseconds;
 
 /// ISO-8601 in UTC with milliseconds, as the other SDKs send it.
 String iso([DateTime? t]) => (t ?? DateTime.now()).toUtc().toIso8601String().replaceFirstMapped(RegExp(r'(\.\d{3})\d+Z$'), (m) => '${m[1]}Z');
@@ -140,19 +183,179 @@ String threshold(double rate) {
 
 bool sampled(double rate, [String? unit]) => rate >= 1 || (rate > 0 && (unit == null ? _random.nextDouble() : fnv(unit)) < rate);
 
+final _lower = RegExp(r'([a-z\d])([A-Z])');
+final _acronym = RegExp(r'([A-Z]+)([A-Z][a-z])');
+final _breaks = RegExp(r'[\s_.\-]+');
+
+/// Lowercase words, split at `_`, `-`, `.`, spaces and case boundaries: `AWSSecretKey` is `aws secret key`.
 String _words(String s) {
-  final spaced = s.replaceAllMapped(RegExp(r'([a-z\d])([A-Z])'), (m) => '${m[1]} ${m[2]}').toLowerCase();
-  return ' ${spaced.split(RegExp(r'[\s_.\-]+')).where((w) => w.isNotEmpty).join(' ')} ';
+  String apart(Match m) => '${m[1]} ${m[2]}';
+  final spaced = s.replaceAllMapped(_lower, apart).replaceAllMapped(_acronym, apart).toLowerCase();
+  return ' ${spaced.split(_breaks).where((w) => w.isNotEmpty).join(' ')} ';
 }
 
-/// A key matches an entry when the entry's words appear in it as a run: `user_token`, not `author` (spec section 19).
-bool sensitive(String key, List<String> extra) {
+final _builtIn = sensitiveKeys.map(_words).toList();
+final _known = <String, bool>{};
+
+/// A key matches an entry when the entry's words appear in it as a run (`user_token`, not `author`), or when an
+/// entry that is a `RegExp` matches it as written (spec section 19.2).
+bool sensitive(String key, List<Pattern> extra) {
+  if (_known.length > 2000) _known.clear();
+  if (_known[key] ??= _builtIn.any(_words(key).contains)) return true;
+  if (extra.isEmpty) return false;
   final k = _words(key);
-  return [...sensitiveKeys, ...extra].any((s) => s.trim().isNotEmpty && k.contains(_listed[s] ??= _words(s)));
+  return extra.any((e) => e is RegExp ? e.hasMatch(key) : (e is String && e.trim().isNotEmpty && k.contains(_words(e))));
 }
 
-/// The built-in list and `redactedKeys` as words, worked out once.
-final _listed = <String, String>{};
+final _notDigit = RegExp(r'\D');
+const _doubled = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9];
+
+bool _luhn(String text) {
+  final d = text.replaceAll(_notDigit, '');
+  var sum = 0;
+  for (var i = 0; i < d.length; i++) {
+    final n = d.codeUnitAt(d.length - 1 - i) - 0x30;
+    sum += i.isOdd ? _doubled[n] : n;
+  }
+  return d.length >= 13 && d.length <= 19 && sum % 10 == 0;
+}
+
+bool _iban(String text) {
+  final s = text.replaceAll(' ', '');
+  if (s.length < 15 || s.length > 34) return false;
+  var r = 0;
+  for (final c in '${s.substring(4)}${s.substring(0, 4)}'.codeUnits) {
+    r = c > 0x39 ? (r * 100 + c - 55) % 97 : (r * 10 + c - 0x30) % 97;
+  }
+  return r == 1;
+}
+
+final _checks = <String, bool Function(Match m, String text)>{
+  'credential': (m, _) => RegExp(r'[0-9._~+/=-]').hasMatch(m[2] ?? ''),
+  'luhn': (m, text) =>
+      !RegExp(r'\d\.$').hasMatch(text.substring(0, m.start)) && !RegExp(r'^\.\d').hasMatch(text.substring(m.end)) && _luhn(m[0]!),
+  'iban_mod97': (m, _) => _iban(m[0]!),
+};
+
+/// A pattern that begins with a run it keeps (a URL scheme, the start of a name) is run from what follows the run:
+/// a backtracking engine would otherwise read the run again from each of its characters. What is replaced is the same.
+const _schemeLead = '([A-Za-z][A-Za-z0-9+.-]*';
+const _nameLead = '([A-Za-z0-9_.-]*';
+final _run = [
+  for (final (re, _, _) in redactPatterns)
+    switch ([_schemeLead, _nameLead].where(re.pattern.startsWith).firstOrNull) {
+      final lead? => RegExp('(${re.pattern.substring(lead.length)}', caseSensitive: re.isCaseSensitive),
+      null => re,
+    },
+];
+final _schemeChar = RegExp(r'[A-Za-z0-9+.\-]');
+final _letter = RegExp(r'[A-Za-z]');
+
+bool _schemeEndsAt(String text, int at) {
+  for (var i = at - 1; i >= 0 && _schemeChar.hasMatch(text[i]); i--) {
+    if (_letter.hasMatch(text[i])) return true;
+  }
+  return false;
+}
+
+final _seen = <String, String>{};
+
+String _patterns(String text) {
+  var out = text;
+  for (var n = 0; n < _run.length; n++) {
+    final (re, replace, check) = redactPatterns[n];
+    final scheme = re.pattern.startsWith(_schemeLead);
+    out = out.replaceAllMapped(_run[n], (m) {
+      if ((check != null && !_checks[check]!(m, m.input)) || (scheme && !_schemeEndsAt(m.input, m.start))) return m[0]!;
+      return replace.replaceFirst(r'$1', m.groupCount > 0 ? m[1] ?? '' : '');
+    });
+  }
+  return out;
+}
+
+/// The value patterns of contracts/redact-patterns.json, after the caller's literals (spec section 19.3).
+String redactText(String text, [List<String> literals = const []]) {
+  for (final v in literals) {
+    if (text.contains(v)) text = text.replaceAll(v, filtered);
+  }
+  if (text.length < redactMinBytes && bytes(text) < redactMinBytes) return text;
+  // A screen name, a time zone, a plan's name: most short strings come again, so their answer is kept.
+  if (text.length >= 256) return _patterns(text);
+  if (_seen.length >= 1000) _seen.clear();
+  return _seen[text] ??= _patterns(text);
+}
+
+/// `redactedKeys`, and the literals of `redactValues` with the SDK's own key.
+typedef Redact = ({List<Pattern> keys, List<String> values});
+
+/// One string, redacted before it is cut to its limit.
+String redacted(Redact r, String s, int limit) => cut(redactText(cut(s, limit + slack), r.values), limit);
+
+/// Keys and string values of plain data, however nested.
+Object? redactDeep(Redact r, Object? v, int limit, [int depth = 0]) {
+  if (v is String) return redacted(r, v, limit);
+  if (depth > 8) return v;
+  if (v is List) return [for (final x in v) redactDeep(r, x, limit, depth + 1)];
+  if (v is! Map) return v;
+  return <String, Object?>{
+    for (final MapEntry(:key, :value) in v.entries)
+      if (key is String) key: sensitive(key, r.keys) ? filtered : redactDeep(r, value, limit, depth + 1),
+  };
+}
+
+/// Redaction over a whole record, after the before-hook and before the queue (spec section 14). Ids, names, types
+/// and a frame's file and function stay as they are.
+Props scrub(Redact r, String category, Props record) {
+  final out = {...record};
+  void on(Props o, String key, int limit) {
+    if (o[key] case final String s) o[key] = redacted(r, s, limit);
+  }
+
+  void deep(String key, int limit) {
+    if (out[key] != null) out[key] = redactDeep(r, out[key], limit);
+  }
+
+  void each(String key, void Function(Props) fn) {
+    if (out[key] case final List list) {
+      out[key] = [
+        for (final x in list)
+          if (x is Map) <String, Object?>{...x.cast<String, Object?>()}.also(fn) else x,
+      ];
+    }
+  }
+
+  if (category == 'event') {
+    deep('payload', maxString);
+    deep('context', maxString);
+  } else if (category == 'identify') {
+    deep(r'$set', maxTraitValue);
+    deep(r'$set_once', maxTraitValue);
+  } else {
+    each('exceptions', (x) {
+      on(x, 'value', maxMessage);
+      on(x, 'stack_raw', maxStackRaw);
+    });
+    each('breadcrumbs', (x) {
+      on(x, 'message', maxCrumbString);
+      if (x['data'] != null) x['data'] = redactDeep(r, x['data'], maxCrumbString);
+    });
+    if (out['tags'] case final Map tags) {
+      out['tags'] = {
+        for (final MapEntry(:key, :value) in tags.entries)
+          if (key is String) key: sensitive(key, r.keys) ? filtered : (value is String ? redacted(r, value, maxTagValue) : value),
+      };
+    }
+    deep('context', maxString);
+  }
+  return out;
+}
+
+extension on Props {
+  Props also(void Function(Props) fn) {
+    fn(this);
+    return this;
+  }
+}
 
 /// `$app_version` and `$app_build` from a `<version>+<build number>`.
 Props appVersion(String? build) {
@@ -161,9 +364,13 @@ Props appVersion(String? build) {
   return {r'$app_version': version, if (number.isNotEmpty) r'$app_build': number.join('+')};
 }
 
-/// Without userinfo, query and fragment, and with each id, email or token segment as `*` (spec section 19).
-String reduceUrl(String url) {
-  final origin = RegExp(r'^(?:[a-zA-Z][a-zA-Z\d+.\-]*:)?(?://[^/?#]*)?').firstMatch(url)![0]!;
+final _origin = RegExp(r'^(?:[a-zA-Z][a-zA-Z\d+.\-]*:)?(?://[^/?#]*)?');
+final _link = RegExp(r'^/|^[a-zA-Z][a-zA-Z\d+.\-]*://');
+
+/// Without userinfo, query and fragment, and with each email or token segment as `*` (spec section 19.5). A span
+/// or breadcrumb URL loses its numeric ids too; a [page], a screen or a deep link keeps them for product analytics.
+String reduceUrl(String url, {bool page = false}) {
+  final origin = _origin.firstMatch(url)![0]!;
   final path = url.substring(origin.length).split(RegExp('[?#]')).first;
   return origin.replaceFirst(RegExp(r'//[^/?#]*@'), '//') +
       path.split('/').map((s) {
@@ -173,8 +380,37 @@ String reduceUrl(String url) {
         } catch (_) {
           // a stray % is read as written
         }
-        return RegExp(r'^\d+$').hasMatch(d) || d.contains('@') || (d.runes.length >= 16 && RegExp(r'\d|^[\da-fA-F-]+$').hasMatch(d)) ? '*' : s;
+        final id = !page && RegExp(r'^\d+$').hasMatch(d);
+        return id || d.contains('@') || (d.runes.length >= 16 && RegExp(r'\d|^[\da-fA-F-]+$').hasMatch(d)) ? '*' : s;
       }).join('/');
+}
+
+/// A deep link reduced like a page URL and cut like any context string, never inside a `%XX` escape.
+String reduceLink(String url) {
+  final reduced = reduceUrl(url, page: true);
+  final short = cut(reduced, maxString);
+  return short.length < reduced.length ? short.replaceFirst(RegExp(r'%[\da-fA-F]?$'), '') : short;
+}
+
+/// A screen name that is a path or a link is reduced like one; any other name stays as it is.
+String reduceScreen(String name) => _link.hasMatch(name) ? reduceLink(name) : name;
+
+/// The campaign parameters of a link's query, which go in the event's context before the link is reduced.
+Props campaign(String url) {
+  final query = url.split('#').first.split('?').skip(1).join('?');
+  final out = <String, Object?>{};
+  for (final pair in query.split('&')) {
+    final i = pair.indexOf('=');
+    final k = i < 0 ? pair : pair.substring(0, i);
+    if (i < 0 || !campaignParams.contains(k)) continue;
+    final v = pair.substring(i + 1).replaceAll('+', ' ');
+    try {
+      out[k] = Uri.decodeComponent(v);
+    } catch (_) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 bool matches(List<Pattern> patterns, String value) => patterns.any((p) {
@@ -187,14 +423,14 @@ bool matches(List<Pattern> patterns, String value) => patterns.any((p) {
 
 /// A bounded, scrubbed, JSON-safe copy (spec sections 14, 19 and 21): cycles, throwing getters and
 /// `toJson`, deep nesting and huge strings each cost at most a placeholder.
-Props clean(Object? input, List<String> redact, {int keys = maxProps, int string = maxString}) {
+Props clean(Object? input, List<Pattern> redact, {int keys = maxProps, int string = maxString}) {
   final out = <String, Object?>{};
   if (input is! Map) return out;
-  final b = _Bounds(redact, string);
+  final b = _Bounds(redact, string + slack);
   try {
     for (final entry in input.entries) {
       if (out.length >= keys) break;
-      final key = cut(str(entry.key), 255);
+      final key = cut(keyName(entry.key), 255);
       out[key] = b.value(key, () => entry.value, 1);
     }
   } catch (_) {
@@ -203,12 +439,28 @@ Props clean(Object? input, List<String> redact, {int keys = maxProps, int string
   return out;
 }
 
-/// One value under [clean]'s rules, for `setContext(name, value)`.
-Object? cleanValue(String key, Object? value, List<String> redact) => _Bounds(redact, maxString).value(key, () => value, 1);
+/// One value under [clean]'s rules, for `setContext(name, value)` and for a thrown value that is no error.
+Object? cleanValue(String key, Object? value, List<Pattern> redact) => _Bounds(redact, maxString + slack).value(key, () => value, 1);
+
+/// An object the SDK does not read is sent as the name of its type, found without running its `toString`,
+/// `runtimeType` or any other code of the app (spec section 19.7).
+String typeName(Object v) => '[${RegExp("'(.+)'").firstMatch(Error.safeToString(v))?[1] ?? 'Object'}]';
+
+/// For the SDK's own log lines and for a thrown value that is no error: an error's message is read the language's
+/// way, and nothing else of the app's is run.
+String describe(Object? v) => switch (v) {
+      null || num() || bool() => '$v',
+      String() => v,
+      Error() || Exception() => str(v),
+      Map() || Iterable() => jsonEncode(cleanValue('', v, const [])),
+      _ => typeName(v),
+    };
+
+String keyName(Object? k) => k is String ? k : (k == null || k is num || k is bool ? '$k' : typeName(k));
 
 class _Bounds {
   _Bounds(this.redact, this.string);
-  final List<String> redact;
+  final List<Pattern> redact;
   final int string;
   final path = Set<Object>.identity();
   var budget = 10000;
@@ -229,8 +481,10 @@ class _Bounds {
     if (v is num) return v.isFinite ? v : null;
     if (v is DateTime) return iso(v);
     if (v is Enum) return v.name;
+    if (v is BigInt || v is Uri || v is Duration) return cut('$v', string);
     if (v is Function) return '[Function]';
     if (v is Error || v is Exception) return cut(str(v), string);
+    if (v is! Map && v is! Iterable) return typeName(v);
     if (path.contains(v)) return '[Circular]';
     if (depth >= maxDepth || budget <= 0) return v is Iterable ? '[List]' : '[Object]';
     path.add(v);
@@ -239,23 +493,25 @@ class _Bounds {
         final out = <String, Object?>{};
         for (final e in v.entries) {
           if (budget <= 0) break;
-          final k = cut(str(e.key), 255);
+          final k = cut(keyName(e.key), 255);
           out[k] = value(k, () => e.value, depth + 1);
         }
         return out;
       }
-      if (v is Iterable) return [for (final x in v.take(100)) if (budget > 0) value('', () => x, depth + 1)];
-      return shape((v as dynamic).toJson(), depth + 1);
-    } on NoSuchMethodError {
-      return cut(str(v), string);
+      return [for (final x in (v as Iterable).take(100)) if (budget > 0) value('', () => x, depth + 1)];
     } finally {
       path.remove(v);
     }
   }
 }
 
-/// Tags are flat strings (api.md section 9.2).
-String? tagValue(Object? v) => v == null || v is Map || v is Iterable || v is Function ? null : cut(str(v), 200);
+/// Tags are flat strings (api.md section 9.2): a string, a number, a boolean or an enum's name.
+String? tagValue(Object? v) => switch (v) {
+      String() => cut(v, maxTagValue + slack),
+      num() || bool() => '$v',
+      Enum() => v.name,
+      _ => null,
+    };
 
 /// A user or device id after trimming, or null when it is not one (spec section 4.3). Numbers are ids.
 String? validId(Object? v) {

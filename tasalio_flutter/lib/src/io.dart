@@ -3,15 +3,15 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:ui';
+import 'dart:typed_data';
+import 'dart:ui' show IsolateNameServer;
+
+import 'package:flutter/widgets.dart';
 
 import 'data.dart';
 import 'options.dart';
 
 const _os = {'android': 'Android', 'ios': 'iOS', 'macos': 'macOS', 'linux': 'Linux', 'windows': 'Windows', 'fuchsia': 'Fuchsia'};
-
-/// Records kept on disk (`maxQueueSize` caps the count): 5 MiB.
-const maxQueueBytes = 5 << 20;
 
 /// The device from dart:io, the engine and libc. Each part that cannot be read is left out.
 Props about() {
@@ -36,13 +36,13 @@ Props about() {
             (Platform.isIOS || Platform.isMacOS ? _native(DynamicLibrary.process(), Platform.isIOS ? 'hw.machine' : 'hw.model') : null);
   });
   read(() {
-    final display = PlatformDispatcher.instance.implicitView!.display;
+    final display = WidgetsBinding.instance.platformDispatcher.implicitView!.display;
     final size = display.size / display.devicePixelRatio;
     out[r'$device'] = Platform.isAndroid || Platform.isIOS ? (size.shortestSide >= 600 ? 'tablet' : 'mobile') : 'desktop';
     out[r'$screen_width'] = size.width.round();
     out[r'$screen_height'] = size.height.round();
   });
-  read(() => out[r'$locale'] = PlatformDispatcher.instance.locale.toLanguageTag());
+  read(() => out[r'$locale'] = WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag());
   read(() {
     out[r'$timezone'] = Platform.isAndroid
         ? _native(DynamicLibrary.open('libc.so'), 'persist.sys.timezone')
@@ -129,25 +129,62 @@ Future<List<int>?> compress(String body) {
   return Isolate.run(zip).then<List<int>?>((v) => v, onError: (Object _) => zip());
 }
 
-/// `dart:io`'s client: no redirects, and a request still running at the deadline is aborted.
+/// A request that timed out or whose connection was reset once it was made: ECONNRESET or EPIPE, or dart:io's own
+/// word for a peer that closed mid-answer. A refused connection or a failed lookup is no server at all.
+bool cutShort(Object e) =>
+    e is TimeoutException ||
+    (e is SocketException && const {32, 54, 104, 10053, 10054}.contains(e.osError?.errorCode)) ||
+    (e is HttpException && e.message.startsWith('Connection closed'));
+
+/// `dart:io`'s client: no redirects, and one deadline for the whole request, the response body included. A request
+/// on a kept-alive connection that ends before any answer is sent again at once on a new one, once: an idle
+/// socket is closed by a NAT or a frozen server without a word (spec section 15.2).
 ({TasalioTransport send, void Function() close}) transport(int timeoutMs) {
   final deadline = Duration(milliseconds: timeoutMs);
   final http = HttpClient()..connectionTimeout = deadline;
+  final used = <int>{};
   Future<TasalioReply> send(String method, Uri url, Map<String, String> headers, List<int> body) async {
     HttpClientRequest? req;
-    final timer = Timer(deadline, () => req?.abort(TimeoutException('ingest did not answer within ${timeoutMs}ms')));
+    StreamSubscription<List<int>>? reading;
+    final late = Completer<Never>();
+    final timer = Timer(deadline, () {
+      final e = TimeoutException('ingest did not answer within ${timeoutMs}ms');
+      req?.abort(e);
+      reading?.cancel();
+      late.completeError(e);
+    });
+    late.future.ignore();
     try {
-      req = await http.openUrl(method, url);
-      req
-        ..followRedirects = false
-        ..contentLength = body.length;
-      headers.forEach(req.headers.set);
-      req.add(body);
-      final res = await req.close();
-      final text = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
-      final out = <String, String>{};
-      res.headers.forEach((name, values) => out[name] = values.join(', '));
-      return (status: res.statusCode, headers: out, body: text);
+      for (var again = false;; again = true) {
+        var reused = false, answered = false;
+        try {
+          final r = req = await http.openUrl(method, url);
+          r
+            ..followRedirects = false
+            ..contentLength = body.length;
+          headers.forEach(r.headers.set);
+          final port = r.connectionInfo?.localPort;
+          reused = port != null && !used.add(port);
+          if (used.length > 64) used.clear();
+          r.add(body);
+          final res = await r.close();
+          answered = true;
+          // Ingest answers in a few hundred bytes; a page from something else is read no further than this.
+          final text = BytesBuilder(copy: false);
+          final done = Completer<void>();
+          reading = res.listen((chunk) {
+            if (text.length < 65536) text.add(chunk);
+          }, onError: done.completeError, onDone: done.complete, cancelOnError: true);
+          await Future.any([done.future, late.future]);
+          final out = <String, String>{};
+          res.headers.forEach((name, values) => out[name] = values.join(', '));
+          return (status: res.statusCode, headers: out, body: utf8.decode(text.takeBytes(), allowMalformed: true));
+        } on TimeoutException {
+          rethrow;
+        } catch (_) {
+          if (again || !reused || answered || late.isCompleted) rethrow;
+        }
+      }
     } finally {
       timer.cancel();
     }
@@ -156,15 +193,60 @@ Future<List<int>?> compress(String body) {
   return (send: send, close: () => http.close(force: true));
 }
 
+/// Android backs up `files/` and restores it onto another phone, which would then share this one's device id and
+/// send its queue again. `no_backup/` beside it is never backed up: what an earlier version kept in `files/` moves.
+Future<String> unbacked(String dir, {bool android = false}) async {
+  final files = Directory(dir);
+  if (!android || files.uri.pathSegments.where((p) => p.isNotEmpty).lastOrNull != 'files') return dir;
+  final home = '${files.parent.path}/no_backup';
+  await Directory(home).create(recursive: true);
+  for (final name in ['tasalio.json', 'tasalio_queue']) {
+    final type = await FileSystemEntity.type('$dir/$name');
+    if (type == FileSystemEntityType.notFound || await FileSystemEntity.type('$home/$name') != FileSystemEntityType.notFound) continue;
+    await (type == FileSystemEntityType.directory ? Directory('$dir/$name') : File('$dir/$name')).rename('$home/$name');
+  }
+  return home;
+}
+
+/// Keeps a file or a folder out of iCloud and device backups, so a restore never clones a device id or a queue.
+void _excludeFromBackup(String path) {
+  if (!Platform.isIOS && !Platform.isMacOS) return;
+  try {
+    final cf = DynamicLibrary.process();
+    final malloc = cf.lookupFunction<Pointer<Uint8> Function(IntPtr), Pointer<Uint8> Function(int)>('malloc');
+    final free = cf.lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>('free');
+    final name = utf8.encode(path);
+    final mem = malloc(name.length + 1);
+    try {
+      mem.asTypedList(name.length).setAll(0, name);
+      final url = cf.lookupFunction<Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Bool), Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, int, bool)>(
+          'CFURLCreateFromFileSystemRepresentation')(nullptr, mem, name.length, FileSystemEntity.isDirectorySync(path));
+      if (url == nullptr) return;
+      cf.lookupFunction<Bool Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>), bool Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Pointer<Void>)>(
+          'CFURLSetResourcePropertyForKey')(url, cf.lookup<Pointer<Void>>('kCFURLIsExcludedFromBackupKey').value, cf.lookup<Pointer<Void>>('kCFBooleanTrue').value, nullptr);
+      cf.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>('CFRelease')(url);
+    } finally {
+      free(mem);
+    }
+  } catch (_) {
+    // the files are still the app's own; only the backup exclusion is missing
+  }
+}
+
 /// Identity in `tasalio.json` and each unsent record in a file of its own under `tasalio_queue/`, so queueing
-/// writes one small file and leaves the rest alone. One engine or process owns the folder at a time; another
-/// reads the identity once and keeps its own records in memory. Storage that cannot be read is never written.
+/// writes one small file and leaves the rest alone. A record's file carries the tag of the key and host it was
+/// made for, and is only read back for them. One engine or process owns the folder at a time; another reads the
+/// identity once and keeps its own records in memory.
 class Store {
-  Store._(this._dir, this.kv, this.queue, this.writable, this._log, this._release);
+  Store._(this._dir, this._tag, this.kv, this.queue, this.writable, this.lost, this._log, this._release);
   final String _dir;
+  final String _tag;
   final Map<String, String> kv;
   final List<(String, String, String)> queue;
   final bool writable;
+
+  /// The identity file was there and could not be parsed: it starts afresh, and this is not a first launch.
+  final bool lost;
   final Log _log;
   final void Function() _release;
   var _chain = Future<void>.value();
@@ -177,8 +259,10 @@ class Store {
   String? _writing;
   var _busy = false;
 
-  static Future<Store> open(Future<String> Function() where, Log log) async {
-    final dir = await where().timeout(const Duration(seconds: 5));
+  /// Null when the storage is there and cannot be read, as before a phone's first unlock: that is not an empty
+  /// storage, and nothing may be made up or written in its place.
+  static Future<Store?> open(Future<String> Function() where, String tag, Log log) async {
+    final dir = await unbacked(await where().timeout(const Duration(seconds: 5)), android: Platform.isAndroid);
     final name = 'tasalio:$dir';
     final port = RawReceivePort((Object? m) {
       if (m is SendPort) m.send(true);
@@ -201,43 +285,60 @@ class Store {
       }
       reply.close();
     }
-    var readable = true;
     final kv = <String, String>{};
     final queue = <(String, String, String)>[];
-    try {
-      await Directory('$dir/tasalio_queue').create(recursive: true);
-      if (owner) {
-        lock = await File('$dir/tasalio.lock').open(mode: FileMode.append);
-        await lock.lock(FileLock.exclusive);
-      }
-    } catch (e) {
-      log.debug('another app process holds the storage, so this one keeps its records in memory: $e');
-      owner = false;
-    }
+    var lost = false;
     final file = File('$dir/tasalio.json');
     try {
-      kv.addAll((jsonDecode(await file.readAsString()) as Map).map((k, v) => MapEntry('$k', '$v')));
-    } on PathNotFoundException {
-      // the first launch
+      await Directory('$dir/tasalio_queue').create(recursive: true);
+      try {
+        kv.addAll((jsonDecode(await file.readAsString()) as Map).map((k, v) => MapEntry('$k', '$v')));
+      } on PathNotFoundException {
+        // the first launch
+      } on FormatException {
+        lost = true;
+      } on TypeError {
+        lost = true;
+      }
     } on FileSystemException catch (e) {
-      log.debug('storage could not be read, so nothing is written this launch: $e');
-      readable = false;
-    } catch (_) {
-      // a damaged file starts afresh
+      log.debug('storage cannot be read now: $e');
+      release();
+      return null;
     }
-    if (owner && readable) {
+    if (owner) {
+      try {
+        lock = await File('$dir/tasalio.lock').open(mode: FileMode.append);
+        await lock.lock(FileLock.exclusive);
+      } catch (e) {
+        log.debug('another app process holds the storage, so this one keeps its records in memory: $e');
+        owner = false;
+      }
+    }
+    if (owner) {
+      _excludeFromBackup('$dir/tasalio_queue');
+      final old = DateTime.now().subtract(maxAge).millisecondsSinceEpoch;
       try {
         final names = [await for (final f in Directory('$dir/tasalio_queue').list()) if (f is File) f.uri.pathSegments.last]..sort();
         for (final n in names) {
-          final c = n.substring(n.lastIndexOf('.') + 1);
-          queue.add((n, c, await File('$dir/tasalio_queue/$n').readAsString()));
+          final parts = n.split('.');
+          final path = '$dir/tasalio_queue/$n';
+          try {
+            // A file of another key or host waits for its own client, for as long as the server would take it.
+            if (parts.length == 3 && parts[1] != tag) {
+              if ((int.tryParse(n.split('-').first) ?? 0) < old) await File(path).delete();
+            } else {
+              queue.add((n, parts.last, await File(path).readAsString()));
+            }
+          } catch (e) {
+            log.debug('a stored record could not be read and is left out: $e');
+          }
         }
       } catch (e) {
-        log.debug('the stored queue could not be read: $e');
+        log.debug('the stored queue could not be listed: $e');
       }
     }
     if (!owner) release();
-    return Store._(dir, kv, queue, owner && readable, log, owner ? release : () {});
+    return Store._(dir, tag, kv, queue, owner, lost, log, owner ? release : () {});
   }
 
   void _run(Future<void> Function() op) => _chain = _chain.then((_) => op()).catchError((Object e) => _log.debug('storage could not be written: $e'));
@@ -249,14 +350,24 @@ class Store {
       final file = File('$_dir/tasalio.json');
       if (text == null) return file.exists().then((e) => e ? file.delete().then((_) {}) : null);
       await File('${file.path}.tmp').writeAsString(text);
+      _excludeFromBackup('${file.path}.tmp');
       await File('${file.path}.tmp').rename(file.path);
     });
   }
 
-  /// Writes one record now; returns its id, or null when this launch does not write.
-  String? add(String c, String s) {
+  /// Stores one record and returns its id, or null when this launch does not write. With [now] it is on disk
+  /// before this returns, for an error the process may not outlive; a record over 64 KiB still waits its turn.
+  String? add(String c, String s, {bool now = false}) {
     if (!writable) return null;
-    final id = '${nowMs().toString().padLeft(15, '0')}-${(_seq++).toString().padLeft(6, '0')}.$c';
+    final id = '${nowMs().toString().padLeft(15, '0')}-${(_seq++).toString().padLeft(6, '0')}.$_tag.$c';
+    if (now && bytes(s) <= 65536) {
+      try {
+        File('$_dir/tasalio_queue/$id').writeAsStringSync(s);
+        return id;
+      } catch (_) {
+        // the pass below tries again
+      }
+    }
     _writes[id] = s;
     _pass();
     return id;
@@ -291,13 +402,15 @@ class Store {
     });
   }
 
+  /// Deletes this key's and host's stored records; another project's are not this client's to delete.
   void clear() {
     if (!writable) return;
     _writes.clear();
     _deletes.clear();
     _run(() async {
       await for (final f in Directory('$_dir/tasalio_queue').list()) {
-        await f.delete();
+        final parts = f.uri.pathSegments.last.split('.');
+        if (parts.length != 3 || parts[1] == _tag) await f.delete();
       }
     });
   }

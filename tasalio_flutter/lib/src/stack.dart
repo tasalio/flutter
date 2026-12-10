@@ -18,16 +18,18 @@ String? packageOf(String file) => file.startsWith('package:') ? file.substring(8
 
 /// Dart VM stack text to wire frames: crash last, 0-based columns, `in_app` for every package but Flutter's,
 /// the SDK's and the excluded ones (spec section 7.1). A `--split-debug-info` build prints `abs` addresses under
-/// a `build_id` header instead: those become `instruction_addr` frames and an image.
+/// a `build_id` header instead: those become `instruction_addr` frames and the image they are resolved against,
+/// each the app's own until the server has read its symbols.
 ({List<Props> frames, Props? image}) parseStack(String stack, InApp app) {
   final frames = <Props>[];
   var native = false;
-  for (final line in stack.split('\n')) {
+  // ponytail: one image for the whole stack; a deferred loading unit has its own build id and would need its own.
+  for (final line in cut(stack, 4 * maxStackRaw).split('\n')) {
     final text = line.trim();
     final a = _abs.firstMatch(text);
     if (a != null) {
       native = true;
-      frames.add({'file': '', 'line': 0, 'function': cut(a[2]!, maxFrameString), 'in_app': a[2]!.startsWith('_kDartIsolate'), 'instruction_addr': '0x${a[1]}'});
+      frames.add({'file': '', 'line': 0, 'function': cut(a[2]!, maxFrameString), 'in_app': true, 'instruction_addr': '0x${a[1]}'});
     } else if (_frame.firstMatch(text) case final m?) {
       final file = m[2]!;
       final package = packageOf(file);
@@ -46,9 +48,9 @@ String? packageOf(String file) => file.startsWith('package:') ? file.substring(8
   }
   Props? image;
   if (native) {
-    final id = RegExp(r"build_id: '([0-9a-fA-F]+)'").firstMatch(stack)?[1];
+    final id = RegExp(r"build_id: '([0-9a-fA-F]+)'").firstMatch(stack)?[1]?.toLowerCase();
     final base = RegExp(r'isolate_dso_base: ([0-9a-f]+)').firstMatch(stack)?[1];
-    image = {'type': 'elf', 'code_id': ?id, if (base != null) 'image_addr': '0x$base', 'arch': ?RegExp(r'arch: (\w+)').firstMatch(stack)?[1]};
+    image = {'type': 'elf', 'debug_id': ?id, if (base != null) 'image_addr': '0x$base', 'arch': ?RegExp(r'arch: (\w+)').firstMatch(stack)?[1]};
     if (id != null) {
       for (final f in frames) {
         f['debug_id'] = cut(id, 64);
@@ -65,7 +67,7 @@ String _message(Object error) {
   } catch (_) {
     // no message getter: the text is the whole description
   }
-  return str(error);
+  return describe(error);
 }
 
 /// An obfuscated or minified build renames types, so known ones are named by what they are.
@@ -124,7 +126,7 @@ Object? _causeOf(Object error) {
     final top = out.isEmpty;
     final real = error is Error || error is Exception;
     final trace = stack ?? (error is Error ? error.stackTrace : null);
-    final text = trace?.toString() ?? '';
+    final text = cut(trace?.toString() ?? '', 4 * maxStackRaw);
     var parsed = parseStack(text, app);
     if (top && (trace == null || trace == StackTrace.empty)) {
       parsed = (frames: parseStack(StackTrace.current.toString(), app).frames.where((f) => f['in_app'] == true).toList(), image: null);
@@ -133,9 +135,9 @@ Object? _causeOf(Object error) {
     image ??= parsed.image;
     out.add({
       'type': cut(real ? _type(error!) : 'Error', maxType),
-      'value': cut(real ? _message(error!) : (error is String ? error : 'Rejected with a non-Error value: ${str(error)}'), maxMessage),
+      'value': cut(real ? _message(error!) : (error is String ? error : 'Rejected with a non-Error value: ${describe(error)}'), maxMessage + slack),
       'stack': parsed.frames,
-      if ((parsed.frames.isEmpty || parsed.image != null) && text.isNotEmpty) 'stack_raw': cut(text, maxStackRaw),
+      if ((parsed.frames.isEmpty || parsed.image != null) && text.isNotEmpty) 'stack_raw': cut(text, maxStackRaw + slack),
     });
     if (error is ParallelWaitError && error.errors is List) {
       for (final e in error.errors as List) {

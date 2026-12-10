@@ -4,22 +4,20 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import 'data.dart';
 import 'options.dart';
 
-/// localStorage holds about 5 MB for the whole site: the queue takes at most 1 MiB of it.
-const maxQueueBytes = 1 << 20;
-
 Props about() {
   final out = <String, Object?>{r'$os': const {'android': 'Android', 'iOS': 'iOS', 'macOS': 'macOS', 'linux': 'Linux', 'windows': 'Windows'}[defaultTargetPlatform.name]};
   try {
-    final display = PlatformDispatcher.instance.implicitView!.display;
+    final display = WidgetsBinding.instance.platformDispatcher.implicitView!.display;
     final size = display.size / display.devicePixelRatio;
     out[r'$device'] = size.shortestSide < 600 ? 'mobile' : 'desktop';
     out[r'$screen_width'] = size.width.round();
     out[r'$screen_height'] = size.height.round();
-    out[r'$locale'] = PlatformDispatcher.instance.locale.toLanguageTag();
+    out[r'$locale'] = WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag();
   } catch (_) {
     // no view yet
   }
@@ -46,7 +44,11 @@ Future<List<int>?> compress(String body) async {
   return buffer.toDart.asUint8List();
 }
 
-/// `fetch` that never follows a redirect, aborted at the deadline; small bodies use `keepalive` so they outlive the page.
+/// A browser tells a reset connection from no network not at all, so only a request past its deadline counts.
+bool cutShort(Object e) => e is TimeoutException;
+
+/// `fetch` that never follows a redirect, aborted at the deadline; small bodies use `keepalive` so they outlive the
+/// page, and the page's path and query never reach ingest as a referrer.
 ({TasalioTransport send, void Function() close}) transport(int timeoutMs) {
   Future<TasalioReply> send(String method, Uri url, Map<String, String> headers, List<int> body) async {
     final abort = _new('AbortController');
@@ -56,6 +58,7 @@ Future<List<int>?> compress(String body) async {
         ..['method'] = method.toJS
         ..['headers'] = headers.jsify()
         ..['redirect'] = 'manual'.toJS
+        ..['referrerPolicy'] = 'strict-origin'.toJS
         ..['keepalive'] = (body.length < 60000).toJS
         ..['signal'] = abort['signal'];
       if (method != 'GET') init['body'] = Uint8List.fromList(body).toJS;
@@ -65,10 +68,13 @@ Future<List<int>?> compress(String body) async {
       return (
         status: redirected ? 307 : (res['status'] as JSNumber).toDartInt,
         headers: {
-          for (final n in ['retry-after', 'x-ratelimit-categories']) n: ?h.callMethod<JSString?>('get'.toJS, n.toJS)?.toDart,
+          for (final n in ['retry-after', 'x-ratelimit-categories', 'content-type']) n: ?h.callMethod<JSString?>('get'.toJS, n.toJS)?.toDart,
         },
         body: (await res.callMethod<JSPromise<JSString>>('text'.toJS).toDart).toDart,
       );
+    } catch (_) {
+      if (!timer.isActive) throw TimeoutException('ingest did not answer within ${timeoutMs}ms');
+      rethrow;
     } finally {
       timer.cancel();
     }
@@ -77,74 +83,103 @@ Future<List<int>?> compress(String body) async {
   return (send: send, close: () {});
 }
 
-/// Identity in localStorage `tasalio`, the unsent queue in `tasalio_q`, written at most once a second.
+/// Identity in localStorage `tasalio` and each unsent record under a key of its own, `tsl_q.<key and host>.<id>`,
+/// so queueing writes one small value and leaves the rest alone.
 class Store {
-  Store._(this.kv, this.queue, this._log) {
-    for (final (id, c, s) in queue) {
-      _q[id] = (c, s);
-    }
-  }
+  Store._(this._tag, this.kv, this.queue, this.lost, this._log);
+  final String _tag;
   final Map<String, String> kv;
   final List<(String, String, String)> queue;
+  final bool lost;
   final Log _log;
   final writable = true;
-  final _q = <String, (String, String)>{};
-  Timer? _timer;
   var _seq = 0;
 
   static JSObject get _ls => globalContext['localStorage'] as JSObject;
 
   static String? _get(String k) => _ls.callMethod<JSString?>('getItem'.toJS, k.toJS)?.toDart;
 
-  void _set(String k, String? v) {
+  bool _set(String k, String? v) {
     try {
       v == null ? _ls.callMethod<JSAny?>('removeItem'.toJS, k.toJS) : _ls.callMethod<JSAny?>('setItem'.toJS, k.toJS, v.toJS);
+      return true;
     } catch (e) {
       _log.debug('storage could not be written: $e');
+      return false;
     }
   }
 
-  static Future<Store> open(Future<String> Function() where, Log log) async {
+  /// Null when the browser refuses localStorage: that is not an empty storage.
+  static Future<Store?> open(Future<String> Function() where, String tag, Log log) async {
     final kv = <String, String>{};
     final queue = <(String, String, String)>[];
+    var lost = false;
+    final String? identity;
+    final names = <String>[];
     try {
-      kv.addAll((jsonDecode(_get('tasalio') ?? '{}') as Map).map((k, v) => MapEntry('$k', '$v')));
+      identity = _get('tasalio');
+      final n = (_ls['length'] as JSNumber).toDartInt;
+      for (var i = 0; i < n; i++) {
+        final k = _ls.callMethod<JSString?>('key'.toJS, i.toJS)?.toDart;
+        if (k != null && k.startsWith('tsl_q.$tag.')) names.add(k);
+      }
+    } catch (e) {
+      log.debug('storage cannot be read: $e');
+      return null;
+    }
+    try {
+      kv.addAll((jsonDecode(identity ?? '{}') as Map).map((k, v) => MapEntry('$k', '$v')));
+    } catch (_) {
+      lost = true;
+    }
+    final store = Store._(tag, kv, queue, lost, log);
+    for (final k in names..sort()) {
+      final s = _get(k);
+      if (s != null) queue.add((k, k.substring(k.lastIndexOf('.') + 1), s));
+    }
+    // What 0.2 kept as one value moves to a key a record.
+    try {
       for (final item in jsonDecode(_get('tasalio_q') ?? '[]') as List) {
-        final [String id, String c, String s] = item as List;
-        queue.add((id, c, s));
+        final [String _, String c, String s] = item as List;
+        final id = store.add(c, s);
+        if (id != null) queue.add((id, c, s));
       }
     } catch (_) {
-      // unreadable storage starts afresh
+      // an unreadable old queue is left behind
     }
-    return Store._(kv, queue, log);
+    store._set('tasalio_q', null);
+    return store;
   }
 
   void saveKv(Map<String, String> kv) => _set('tasalio', kv.isEmpty ? null : jsonEncode(kv));
 
-  void _dirty() => _timer ??= Timer(const Duration(seconds: 1), settle);
-
-  String? add(String c, String s) {
-    final id = '${nowMs()}-${_seq++}';
-    _q[id] = (c, s);
-    _dirty();
-    return id;
+  /// localStorage writes on the UI thread, so a record over 64 KiB stays in memory (spec section 27), as does
+  /// one the quota refuses.
+  String? add(String c, String s, {bool now = false}) {
+    if (s.length > 65536 ~/ 3 && bytes(s) > 65536) return null;
+    final id = 'tsl_q.$_tag.${nowMs().toString().padLeft(15, '0')}-${(_seq++).toString().padLeft(6, '0')}.$c';
+    return _set(id, s) ? id : null;
   }
 
   void remove(Iterable<String> ids) {
-    ids.forEach(_q.remove);
-    _dirty();
+    for (final id in ids) {
+      _set(id, null);
+    }
   }
 
   void clear() {
-    _q.clear();
-    _dirty();
+    try {
+      final n = (_ls['length'] as JSNumber).toDartInt;
+      remove([
+        for (var i = 0; i < n; i++)
+          if (_ls.callMethod<JSString?>('key'.toJS, i.toJS)?.toDart case final String k when k.startsWith('tsl_q.$_tag.')) k,
+      ]);
+    } catch (e) {
+      _log.debug('storage could not be cleared: $e');
+    }
   }
 
-  Future<void> settle() async {
-    _timer?.cancel();
-    _timer = null;
-    _set('tasalio_q', _q.isEmpty ? null : jsonEncode([for (final MapEntry(:key, :value) in _q.entries) [key, value.$1, value.$2]]));
-  }
+  Future<void> settle() async {}
 
-  Future<void> close() => settle();
+  Future<void> close() async {}
 }

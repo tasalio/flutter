@@ -45,7 +45,7 @@ void main() {
     final error = each(1000, (i) => Tasalio.captureException(StateError('failure $i'), stackTrace: StackTrace.current));
     final headers = each(10000, (_) => Tasalio.traceHeaders(Uri.parse('https://api.test/cart')));
 
-    final d = Dispatcher(send: (_, _, _) async => noReply, log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: maxQueueBytes, added: (_) {}, removed: (_) {});
+    final d = Dispatcher(send: (_, _, _) async => noReply, log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 1 << 20, added: (_) {}, removed: (_) {});
     for (final f in files) {
       d.push('event', f.readAsStringSync());
     }
