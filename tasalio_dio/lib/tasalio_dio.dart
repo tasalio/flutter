@@ -5,7 +5,8 @@ import 'package:dio/dio.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
 
 /// Adds `traceparent` and `baggage` to requests for `tracePropagationTargets`, so your API joins the app's
-/// trace, device and session, and leaves a breadcrumb for every request. It never changes what dio does.
+/// trace, device and session, and leaves a breadcrumb for every request. A request that carries its own
+/// `traceparent` keeps it. It never changes what dio does.
 class TasalioDioInterceptor extends Interceptor {
   static const _started = 'tasalio.started';
 
@@ -32,7 +33,7 @@ class TasalioDioInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     _safe(() {
-      options.headers.addAll(Tasalio.traceHeaders(options.uri, options.headers['baggage']?.toString()));
+      options.headers.addAll(Tasalio.traceHeaders(options.uri, options.headers['baggage']?.toString(), options.headers['traceparent']?.toString()));
       options.extra[_started] = DateTime.now();
     });
     handler.next(options);

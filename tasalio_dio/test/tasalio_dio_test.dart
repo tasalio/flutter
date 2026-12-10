@@ -47,13 +47,18 @@ void main() {
     expect(res.data, {'ok': true});
     expect(adapter.seen.single.headers['traceparent'], isNotNull);
     expect(adapter.seen.single.headers['baggage'], contains('tasalio.device_id='));
+    const own = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+    await dio.get<void>('https://api.shop.test/cart', options: Options(headers: {'TraceParent': own, 'Baggage': 'vendor=1'}));
+    final h = adapter.seen.last.headers;
+    expect(h.keys.where((k) => k.toLowerCase() == 'traceparent' || k.toLowerCase() == 'tracestate').map((k) => h[k]), [own], reason: 'the app\'s own trace stays');
+    expect(h.keys.where((k) => k.toLowerCase() == 'baggage').map((k) => h[k]), [startsWith('vendor=1,tasalio.device_id=')]);
     await expectLater(dio.get<void>('https://other.test/missing'), throwsA(isA<DioException>()));
     expect(adapter.seen.last.headers.containsKey('traceparent'), false);
 
     Tasalio.captureMessage('after requests');
     await Tasalio.flush();
     final crumbs = sent.single['breadcrumbs'] as List;
-    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/carts/*', 200), ('https://other.test/missing', 404)]);
+    expect(crumbs.map((c) => (c['data']['url'], c['data']['status_code'])), [('https://api.shop.test/carts/*', 200), ('https://api.shop.test/cart', 200), ('https://other.test/missing', 404)]);
     await Tasalio.close(0);
     dir.deleteSync(recursive: true);
   });

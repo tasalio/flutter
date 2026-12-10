@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+### Behaviour
+
+- A request that carries its own `traceparent` keeps it: the app's trace is never replaced, and the request gets no `tracestate` of Tasalio's. Its `baggage` is kept in front of Tasalio's entries. Needs `tasalio_flutter` 0.3.0.
+
 ## 0.2.0
 
 ### Behaviour

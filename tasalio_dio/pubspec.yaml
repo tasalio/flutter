@@ -1,6 +1,6 @@
 name: tasalio_dio
 description: Tasalio for dio. Adds traceparent and baggage to requests for your own API and a breadcrumb for every request.
-version: 0.2.0
+version: 0.3.0
 homepage: https://tasalio.com/docs/install/flutter
 repository: https://github.com/tasalio/flutter/tree/main/tasalio_dio
 issue_tracker: https://github.com/tasalio/flutter/issues
@@ -13,7 +13,7 @@ dependencies:
   dio: ^5.0.0
   flutter:
     sdk: flutter
-  tasalio_flutter: ^0.2.0
+  tasalio_flutter: ^0.3.0
 
 dev_dependencies:
   flutter_test:
