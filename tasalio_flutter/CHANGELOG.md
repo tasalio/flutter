@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - `TasalioHttpOverrides.install()` adds `traceparent` and `baggage` to `dart:io` requests for `tracePropagationTargets`, `HttpClient` and `http.get` included, over the app's own `HttpOverrides`. Opt-in; it does nothing on the web.
 
