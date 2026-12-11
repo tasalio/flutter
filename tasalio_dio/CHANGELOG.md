@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- Requires tasalio_flutter 0.4.0 (spec 1.6.0).
+
 ## 0.3.0
 
 ### Behaviour
