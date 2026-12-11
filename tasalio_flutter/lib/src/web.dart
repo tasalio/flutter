@@ -221,3 +221,7 @@ class Store {
     if (_listener != null) globalContext.callMethod<JSAny?>('removeEventListener'.toJS, 'storage'.toJS, _listener);
   }
 }
+
+abstract final class TasalioHttpOverrides {
+  static void install() {}
+}

@@ -8,6 +8,7 @@ import 'dart:ui' show IsolateNameServer;
 
 import 'package:flutter/widgets.dart';
 
+import 'client.dart';
 import 'data.dart';
 import 'options.dart';
 import 'stack.dart';
@@ -511,4 +512,175 @@ class Store {
   Future<void> settle() => _chain;
 
   Future<void> close() => _chain.whenComplete(_release);
+}
+
+/// Adds `traceparent` and `baggage` to `dart:io` requests for `tracePropagationTargets`, `package:http`'s
+/// `http.get` included, by the rules `TasalioHttpClient` follows. It wraps the overrides in place when it is made.
+class TasalioHttpOverrides extends HttpOverrides {
+  TasalioHttpOverrides() : _inner = HttpOverrides.current;
+
+  final HttpOverrides? _inner;
+
+  /// Installs it as `HttpOverrides.global`, over the overrides already there. Does nothing on the web.
+  static void install() => HttpOverrides.global = TasalioHttpOverrides();
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      _TracedClient(_inner?.createHttpClient(context) ?? super.createHttpClient(context));
+
+  @override
+  String findProxyFromEnvironment(Uri url, Map<String, String>? environment) =>
+      _inner?.findProxyFromEnvironment(url, environment) ?? super.findProxyFromEnvironment(url, environment);
+}
+
+class _TracedClient implements HttpClient {
+  _TracedClient(this._c);
+
+  final HttpClient _c;
+
+  Future<HttpClientRequest> _traced(Future<HttpClientRequest> r) => r.then(_TracedRequest.new);
+
+  @override
+  Future<HttpClientRequest> open(String method, String host, int port, String path) => _traced(_c.open(method, host, port, path));
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) => _traced(_c.openUrl(method, url));
+  @override
+  Future<HttpClientRequest> get(String host, int port, String path) => _traced(_c.get(host, port, path));
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _traced(_c.getUrl(url));
+  @override
+  Future<HttpClientRequest> post(String host, int port, String path) => _traced(_c.post(host, port, path));
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) => _traced(_c.postUrl(url));
+  @override
+  Future<HttpClientRequest> put(String host, int port, String path) => _traced(_c.put(host, port, path));
+  @override
+  Future<HttpClientRequest> putUrl(Uri url) => _traced(_c.putUrl(url));
+  @override
+  Future<HttpClientRequest> delete(String host, int port, String path) => _traced(_c.delete(host, port, path));
+  @override
+  Future<HttpClientRequest> deleteUrl(Uri url) => _traced(_c.deleteUrl(url));
+  @override
+  Future<HttpClientRequest> patch(String host, int port, String path) => _traced(_c.patch(host, port, path));
+  @override
+  Future<HttpClientRequest> patchUrl(Uri url) => _traced(_c.patchUrl(url));
+  @override
+  Future<HttpClientRequest> head(String host, int port, String path) => _traced(_c.head(host, port, path));
+  @override
+  Future<HttpClientRequest> headUrl(Uri url) => _traced(_c.headUrl(url));
+
+  @override
+  Duration get idleTimeout => _c.idleTimeout;
+  @override
+  set idleTimeout(Duration v) => _c.idleTimeout = v;
+  @override
+  Duration? get connectionTimeout => _c.connectionTimeout;
+  @override
+  set connectionTimeout(Duration? v) => _c.connectionTimeout = v;
+  @override
+  int? get maxConnectionsPerHost => _c.maxConnectionsPerHost;
+  @override
+  set maxConnectionsPerHost(int? v) => _c.maxConnectionsPerHost = v;
+  @override
+  bool get autoUncompress => _c.autoUncompress;
+  @override
+  set autoUncompress(bool v) => _c.autoUncompress = v;
+  @override
+  String? get userAgent => _c.userAgent;
+  @override
+  set userAgent(String? v) => _c.userAgent = v;
+  @override
+  set authenticate(Future<bool> Function(Uri url, String scheme, String? realm)? f) => _c.authenticate = f;
+  @override
+  set authenticateProxy(Future<bool> Function(String host, int port, String scheme, String? realm)? f) => _c.authenticateProxy = f;
+  @override
+  set connectionFactory(Future<ConnectionTask<Socket>> Function(Uri url, String? proxyHost, int? proxyPort)? f) => _c.connectionFactory = f;
+  @override
+  set findProxy(String Function(Uri url)? f) => _c.findProxy = f;
+  @override
+  set badCertificateCallback(bool Function(X509Certificate cert, String host, int port)? callback) => _c.badCertificateCallback = callback;
+  @override
+  set keyLog(Function(String line)? callback) => _c.keyLog = callback;
+  @override
+  void addCredentials(Uri url, String realm, HttpClientCredentials credentials) => _c.addCredentials(url, realm, credentials);
+  @override
+  void addProxyCredentials(String host, int port, String realm, HttpClientCredentials credentials) =>
+      _c.addProxyCredentials(host, port, realm, credentials);
+  @override
+  void close({bool force = false}) => _c.close(force: force);
+}
+
+/// Adds the headers just before they are sent, so the ones the app set itself count, as they do for the other clients.
+class _TracedRequest implements HttpClientRequest {
+  _TracedRequest(this._r);
+
+  final HttpClientRequest _r;
+  var _sent = false;
+
+  HttpClientRequest get _ready {
+    if (!_sent) {
+      _sent = true;
+      final h = _r.headers;
+      Tasalio.traceHeaders(_r.uri, h['baggage']?.join(','), h['traceparent']?.first).forEach(h.set);
+    }
+    return _r;
+  }
+
+  @override
+  void add(List<int> data) => _ready.add(data);
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) => _r.addError(error, stackTrace);
+  @override
+  Future<void> addStream(Stream<List<int>> stream) => _ready.addStream(stream);
+  @override
+  Future<void> flush() => _ready.flush();
+  @override
+  void write(Object? object) => _ready.write(object);
+  @override
+  void writeAll(Iterable<dynamic> objects, [String separator = '']) => _ready.writeAll(objects, separator);
+  @override
+  void writeln([Object? object = '']) => _ready.writeln(object);
+  @override
+  void writeCharCode(int charCode) => _ready.writeCharCode(charCode);
+  @override
+  Future<HttpClientResponse> close() => _ready.close();
+  @override
+  void abort([Object? exception, StackTrace? stackTrace]) => _r.abort(exception, stackTrace);
+
+  @override
+  Future<HttpClientResponse> get done => _r.done;
+  @override
+  HttpConnectionInfo? get connectionInfo => _r.connectionInfo;
+  @override
+  List<Cookie> get cookies => _r.cookies;
+  @override
+  HttpHeaders get headers => _r.headers;
+  @override
+  String get method => _r.method;
+  @override
+  Uri get uri => _r.uri;
+  @override
+  Encoding get encoding => _r.encoding;
+  @override
+  set encoding(Encoding v) => _r.encoding = v;
+  @override
+  bool get bufferOutput => _r.bufferOutput;
+  @override
+  set bufferOutput(bool v) => _r.bufferOutput = v;
+  @override
+  int get contentLength => _r.contentLength;
+  @override
+  set contentLength(int v) => _r.contentLength = v;
+  @override
+  bool get followRedirects => _r.followRedirects;
+  @override
+  set followRedirects(bool v) => _r.followRedirects = v;
+  @override
+  int get maxRedirects => _r.maxRedirects;
+  @override
+  set maxRedirects(int v) => _r.maxRedirects = v;
+  @override
+  bool get persistentConnection => _r.persistentConnection;
+  @override
+  set persistentConnection(bool v) => _r.persistentConnection = v;
 }

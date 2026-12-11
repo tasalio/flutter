@@ -680,6 +680,34 @@ void main() {
     expect(Tasalio.traceHeaders(Uri.parse('https://ingest.test/v1/batch')), isEmpty);
   });
 
+  test('TasalioHttpOverrides traces dart:io and package:http requests, over the overrides already there', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final seen = <String, Map<String, String?>>{};
+    server.listen((req) async {
+      seen[req.uri.path] = {for (final k in ['traceparent', 'baggage']) k: req.headers[k]?.join('|')};
+      await req.drain<void>();
+      await req.response.close();
+    });
+    await Tasalio.init(options: options(Ingest(), targets: ['127.0.0.1'])).ready;
+    final app = _CountingHttp();
+    await HttpOverrides.runWithHttpOverrides(
+        () => HttpOverrides.runWithHttpOverrides(() async {
+              final req = await HttpClient().getUrl(Uri.parse('http://127.0.0.1:${server.port}/io'));
+              req.headers.set('baggage', 'vendor=1');
+              await (await req.close()).drain<void>();
+              await http.get(Uri.parse('http://127.0.0.1:${server.port}/http'));
+            }, TasalioHttpOverrides()),
+        app);
+    await server.close();
+    final ids = 'tasalio.device_id=${Tasalio.getDeviceId()},tasalio.session_id=${Tasalio.getSessionId()}';
+    expect(seen['/io']!['baggage'], 'vendor=1,$ids');
+    expect(seen['/http']!['baggage'], ids);
+    for (final h in seen.values) {
+      expect(h['traceparent'], matches(r'^00-[0-9a-f]{32}-[0-9a-f]{16}-01$'));
+    }
+    expect(app.made, 2);
+  });
+
   test('a target matches its host and subdomains, never a host that only contains it', () async {
     await Tasalio.init(options: options(Ingest(), targets: ['api.shop.test', RegExp(r'^https://cdn\.test/api/')])).ready;
     for (final (url, sent) in [
@@ -1030,6 +1058,16 @@ class Wrapped implements Exception {
 
 /// flutter_test answers every dart:io request with a 400; this lets one test reach a local server.
 class _RealHttp extends HttpOverrides {}
+
+class _CountingHttp extends HttpOverrides {
+  var made = 0;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    made++;
+    return super.createHttpClient(context);
+  }
+}
 
 Future<void> _busyOwner((SendPort, String) args) async {
   final (ready, path) = args;
