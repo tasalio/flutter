@@ -12,7 +12,6 @@ typedef Reply = ({int status, Object? body, int retryAfter, String categories, b
 /// for the network to change.
 typedef Decision = ({String action, int wait, String code, List<String>? categories, bool billing, bool network});
 
-const noReply = (status: 0, body: null, retryAfter: 0, categories: '', html: false, cut: false);
 const _monthlyHold = 21600;
 const _maxHold = 3600;
 const _portalMs = 300000;
@@ -91,6 +90,8 @@ class Route {
 
 typedef Send = Future<Reply> Function(String path, String body, bool gzip);
 
+enum _Result { ok, failed, split, retry, stop }
+
 const _evict = ['event', 'identify', 'error'];
 
 /// The two ingest queues, holds, retries and the client report (spec sections 15, 16 and 20).
@@ -127,6 +128,9 @@ class Dispatcher {
 
   /// Body-level `context` for both endpoints, as JSON.
   String context = '{}';
+
+  /// Nothing is sent before this completes: remote config may turn sending off or down first.
+  Future<void> gate = Future.value();
   final routes = [Route('/v1/errors', ['error'], maxErrorItems), Route('/v1/batch', ['event', 'identify'], maxBatchItems)];
   final _counts = <String, int>{};
   final _until = <String, int>{};
@@ -158,11 +162,15 @@ class Dispatcher {
     while (size > maxQueueSize || bytes > maxBytes) {
       Entry? victim;
       for (final cat in _evict) {
-        victim = route(cat).q.where((e) => e.c == cat && !inflight.contains(e)).firstOrNull;
-        if (victim != null) break;
+        final q = route(cat).q;
+        final i = q.indexWhere((e) => e.c == cat && !inflight.contains(e));
+        if (i < 0) continue;
+        victim = q.removeAt(i);
+        break;
       }
       if (victim == null) break;
-      remove([victim]);
+      bytes -= victim.n;
+      removed([victim]);
       count('queue_overflow', victim.c);
       log.debug('the queue is full, so its oldest ${victim.c} was dropped');
     }
@@ -294,6 +302,7 @@ class Dispatcher {
   }
 
   Future<bool> _drain(bool explicit) async {
+    await gate;
     if (stopped) return false;
     final owed = {for (final r in routes) ...r.q};
     var ok = true;
@@ -321,7 +330,7 @@ class Dispatcher {
         size += e.n;
       }
       final result = await _request(r, chunk);
-      if (result == 'split') {
+      if (result == _Result.split) {
         if (chunk.length == 1) {
           _drop(chunk, 'invalid', 'a ${r.path} record the server refused as too large');
           ok = false;
@@ -331,8 +340,8 @@ class Dispatcher {
         continue;
       }
       limit = min(r.max, _batch);
-      if (result == 'failed') ok = false;
-      if (result == 'stop' || result == 'retry') return false;
+      if (result == _Result.failed) ok = false;
+      if (result == _Result.stop || result == _Result.retry) return false;
       owed.removeAll(chunk);
     }
     return ok && !r.q.any(owed.contains);
@@ -380,8 +389,7 @@ class Dispatcher {
     }
   }
 
-  /// `ok`, `failed`, `split`, `retry` or `stop`.
-  Future<String> _request(Route r, List<Entry> entries) async {
+  Future<_Result> _request(Route r, List<Entry> entries) async {
     inflight.addAll(entries);
     try {
       final built = body(r, entries);
@@ -400,7 +408,7 @@ class Dispatcher {
           _portal = mono() + _portalMs;
           log.warn('${r.path} was answered by something other than ingest (a captive portal or a proxy); the queue is kept', 'portal');
           schedule(_portalMs);
-          return 'retry';
+          return _Result.retry;
         }
         if (d.action == 'drop' || d.action == 'degrade') {
           _clear(r.cats);
@@ -414,16 +422,16 @@ class Dispatcher {
             count('invalid', e.c);
           }
           if (d.code != 'ok' && entries.isNotEmpty) log.warn('the server refused ${entries.length} ${r.path} record(s) (${d.code}); they were dropped', d.code);
-          return refused.isEmpty ? 'ok' : 'failed';
+          return refused.isEmpty ? _Result.ok : _Result.failed;
         }
-        if (d.action == 'split') return 'split';
+        if (d.action == 'split') return _Result.split;
         if (d.action == 'shutdown') {
           stopped = true;
           log.error('the key was refused (${d.code}); nothing more is sent');
           for (final q in routes) {
             _drop(q.q.toList(), 'send_error', 'queued record(s) after the key was refused');
           }
-          return 'stop';
+          return _Result.stop;
         }
         if (d.action == 'hold') {
           final cats = held(r.cats, d.categories);
@@ -438,7 +446,7 @@ class Dispatcher {
             log.debug('${r.path} held: ${cats.join(', ')} (${d.code})');
           }
           schedule(nextIn());
-          return 'retry';
+          return _Result.retry;
         }
         // A phone is offline often and says so rarely: a failed connection never uses up the retry budget (spec
         // section 15.2). A batch that timed out on a slow link would time out again, so the next one is half the size.
@@ -452,12 +460,12 @@ class Dispatcher {
           if (tries >= 10) {
             _clear(r.cats);
             _drop(entries, 'send_error', '${r.path} record(s) after $tries failed attempts (${d.code})');
-            return 'failed';
+            return _Result.failed;
           }
         }
         _hold(r.cats, d.wait, true, reply.retryAfter > 0);
         schedule(nextIn());
-        return 'retry';
+        return _Result.retry;
       }
     } finally {
       inflight.removeAll(entries);
@@ -466,9 +474,9 @@ class Dispatcher {
 
   List<Entry> _rejected(Route r, List<Entry> entries, Object? body) {
     if (body is! Map) return const [];
-    for (final key in ['traits_dropped', 'identify_ignored', 'errors']) {
-      final list = body[key];
-      if (list is List && list.isNotEmpty) log.warn('${r.path} $key: ${cut(jsonEncode(list), 500)}', key);
+    for (final key in ['traits_dropped', 'identify_ignored', 'errors', 'suppressed', 'capped']) {
+      final v = body[key];
+      if ((v is List && v.isNotEmpty) || (v is num && v > 0)) log.warn('${r.path} $key: ${cut(jsonEncode(v), 500)}', key);
     }
     final list = body['errors'];
     if (list is! List) return const [];
@@ -480,14 +488,20 @@ class Dispatcher {
   }
 
   /// Queues what an earlier launch stored, within the server's 7-day window, with its own ids and timestamps.
-  /// A record cut short by a crash mid-write is dropped.
+  /// A record cut short by a crash mid-write is dropped and counted `invalid`, one past the window `send_error`.
   void adopt(List<(String, String, String)> stored) {
     final oldest = DateTime.now().subtract(maxAge);
     final stale = <Entry>[];
     for (final (file, c, s) in stored) {
       final t = DateTime.tryParse(RegExp(r'"timestamp":"([^"]+)"').firstMatch(s)?[1] ?? '');
-      final whole = s.startsWith('{') && s.endsWith('}') && routes.any((r) => r.cats.contains(c));
-      whole && t != null && t.isAfter(oldest) ? push(c, s, file) : stale.add(Entry(c, s)..file = file);
+      final known = routes.any((r) => r.cats.contains(c));
+      final whole = s.startsWith('{') && s.endsWith('}') && known;
+      if (whole && t != null && t.isAfter(oldest)) {
+        push(c, s, file);
+        continue;
+      }
+      stale.add(Entry(c, s)..file = file);
+      if (known) count(whole && t != null ? 'send_error' : 'invalid', c);
     }
     if (stale.isNotEmpty) removed(stale);
     if (size > 0) schedule(0);

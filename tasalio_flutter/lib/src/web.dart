@@ -83,8 +83,14 @@ bool cutShort(Object e) => e is TimeoutException;
   return (send: send, close: () {});
 }
 
+/// A browser runs no other isolate.
+void Function() watchErrors(Object isolate, void Function(Object error, StackTrace stack) report, void Function() ended) => () {};
+
+Map<String, String> _parse(String? identity) => (jsonDecode(identity ?? '{}') as Map).map((k, v) => MapEntry('$k', '$v'));
+
 /// Identity in localStorage `tasalio` and each unsent record under a key of its own, `tsl_q.<key and host>.<id>`,
-/// so queueing writes one small value and leaves the rest alone.
+/// so queueing writes one small value and leaves the rest alone. Every tab writes, so each writes only what it
+/// changed, and hears what the others change.
 class Store {
   Store._(this._tag, this.kv, this.queue, this.lost, this._log);
   final String _tag;
@@ -94,6 +100,7 @@ class Store {
   final Log _log;
   final writable = true;
   var _seq = 0;
+  JSFunction? _listener;
 
   static JSObject get _ls => globalContext['localStorage'] as JSObject;
 
@@ -110,7 +117,8 @@ class Store {
   }
 
   /// Null when the browser refuses localStorage: that is not an empty storage.
-  static Future<Store?> open(Future<String> Function() where, String tag, Log log) async {
+  static Future<Store?> open(Future<String> Function() where, String tag, Log log,
+      {void Function()? onLost, void Function(Map<String, String> kv)? onChange}) async {
     final kv = <String, String>{};
     final queue = <(String, String, String)>[];
     var lost = false;
@@ -128,7 +136,7 @@ class Store {
       return null;
     }
     try {
-      kv.addAll((jsonDecode(identity ?? '{}') as Map).map((k, v) => MapEntry('$k', '$v')));
+      kv.addAll(_parse(identity));
     } catch (_) {
       lost = true;
     }
@@ -148,10 +156,38 @@ class Store {
       // an unreadable old queue is left behind
     }
     store._set('tasalio_q', null);
+    if (onChange != null) {
+      store._listener = ((JSObject e) {
+        final key = (e['key'] as JSString?)?.toDart;
+        if (key != null && key != 'tasalio') return;
+        try {
+          onChange(_parse((e['newValue'] as JSString?)?.toDart));
+        } catch (_) {
+          // another tab wrote something unreadable: this one keeps what it has
+        }
+      }).toJS;
+      globalContext.callMethod<JSAny?>('addEventListener'.toJS, 'storage'.toJS, store._listener);
+    }
     return store;
   }
 
-  void saveKv(Map<String, String> kv) => _set('tasalio', kv.isEmpty ? null : jsonEncode(kv));
+  Future<bool> claim() async => true;
+
+  /// Only the keys this tab [changed], over what is stored now: a tab that is behind never brings back a user who
+  /// logged out or an identity that was opted out in another.
+  void saveKv(Map<String, String> kv, Set<String> changed) {
+    Map<String, String> stored;
+    try {
+      stored = _parse(_get('tasalio'));
+    } catch (_) {
+      stored = {};
+    }
+    for (final k in changed) {
+      final v = kv[k];
+      v == null ? stored.remove(k) : stored[k] = v;
+    }
+    _set('tasalio', stored.isEmpty ? null : jsonEncode(stored));
+  }
 
   /// localStorage writes on the UI thread, so a record over 64 KiB stays in memory (spec section 27), as does
   /// one the quota refuses.
@@ -181,5 +217,7 @@ class Store {
 
   Future<void> settle() async {}
 
-  Future<void> close() async {}
+  Future<void> close() async {
+    if (_listener != null) globalContext.callMethod<JSAny?>('removeEventListener'.toJS, 'storage'.toJS, _listener);
+  }
 }

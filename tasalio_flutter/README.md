@@ -57,7 +57,7 @@ GoRouter(observers: [TasalioNavigatorObserver()], routes: [...]);
 - **Deep links:** `$deep_link` with `$url` reduced like a screen path, its campaign parameters in the context, for each link Flutter routes to the app. For links a plugin such as `app_links` hands you, call `Tasalio.deepLink(uri.toString())`.
 - **Sessions:** a new session at each cold start, kept across the background for 30 minutes of inactivity, 24 hours at most.
 - **Device:** OS, OS version, model, screen size, locale, time zone and app version and build, from `dart:io`, the engine, libc and CoreFoundation, with no plugin. They are read again when the locale or the screen size changes and on each return to the app.
-- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. A request that sets its own `traceparent` keeps it. `TasalioHttpClient()` from `tasalio_http` does it for `package:http`, `TasalioDioInterceptor()` from `tasalio_dio` for dio; both leave a breadcrumb per request, its URL without userinfo, query and fragment and with ids and tokens as `*`.
+- **Your API:** requests to `tracePropagationTargets` carry `traceparent` and `baggage`, so a backend with a Tasalio SDK joins the app's trace, device and session. A target is a host and matches its subdomains too (`api.example.com` matches `eu.api.example.com`, never `api.example.com.evil.io`); a `RegExp` is tested against the whole URL. The parent span in `traceparent` is the one the screen's own errors and events carry, so a backend's spans lead back to them. A request that sets its own `traceparent` keeps it, and one with its own `baggage` keeps its members and gains Tasalio's once. Until storage is read a request carries `traceparent` alone. `TasalioHttpClient()` from `tasalio_http` does it for `package:http`, `TasalioDioInterceptor()` from `tasalio_dio` for dio; both leave a breadcrumb per request, its URL without userinfo, query and fragment and with ids and tokens as `*`.
 - **Privacy:** every string sent passes the value patterns Tasalio's server runs (private keys, URL passwords, secret query parameters, `key=value` secrets, JWTs, provider API keys, `Bearer` credentials, card numbers and IBANs), and every value under a key like `password`, `token` or `cookie` is `[Filtered]`, after your `before*` hooks and before anything is cut. An object the SDK does not know is sent as its type name: its `toString`, `toJson` and getters never run.
 
 ```dart
@@ -74,7 +74,9 @@ Records wait on the device until a send works, across restarts, for up to 7 days
 
 The SDK's files are left out of backups: on Android they live in `no_backup/`, on iOS and macOS they are marked excluded, so a phone restored from a backup never shares a device id or sends an old queue again.
 
-One engine owns the folder at a time. A second one in the same app (add-to-app, a push-message or `workmanager` handler) or a second copy of a desktop app reads the identity, keeps its own records in memory and writes nothing, so it can never overwrite the first. Storage that cannot be read is never taken for an empty one: that launch makes up no device id, writes nothing and announces no install. A launch in the background before the phone's first unlock holds its calls until the app is opened and storage can be read.
+One engine owns the folder at a time. A second one in the same app (add-to-app, a push-message or `workmanager` handler) or a second copy of a desktop app reads the identity, keeps its own records in memory and writes nothing, so it can never overwrite the first. When the engine the person sees comes to the front while a background engine owns the folder, it takes it over: the background engine writes what it owes and lets go, and the front one reads the identity and the queue again, so a logout there is kept. An engine with no view, such as a push handler's, never starts or extends a session. On the web every tab writes only the identity keys it changed and follows the changes of the others, so a tab left open never brings back a user who logged out or opted out elsewhere.
+
+Remote config is asked for at start, and nothing is sent before it answers or fails: a project switched off drops what is queued, on disk too. Its answer is kept for its `max-age`, and the next answer replaces it, so a product turned back on, or a sample rate raised back, returns to what your code set. Storage that cannot be read is never taken for an empty one: that launch makes up no device id, writes nothing and announces no install. A launch in the background before the phone's first unlock holds its calls until the app is opened and storage can be read.
 
 A 429 or a monthly cap holds what the server named until it says so, even across a return to the foreground; a failed connection never uses up a record's retries. A batch that times out is halved for the next request. A captive portal's page or a redirect keeps the queue until the network changes.
 
@@ -102,14 +104,13 @@ Every option is on `TasalioOptions`. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENV
 | `ignoreErrors` | `[]` | Strings or `RegExp`s matched against an error's type and message |
 | `beforeSend`, `beforeTrack`, `beforeBreadcrumb` | none | Change a record or return `null` to drop it |
 | `integrations`, `defaultIntegrations` | `[]`, `true` | `false` drops the error handlers and lifecycle events |
-| `tracePropagationTargets` | `[]` | Hosts that receive `traceparent` and `baggage` |
+| `tracePropagationTargets` | `[]` | Hosts that receive `traceparent` and `baggage`, with their subdomains, or `RegExp`s of the whole URL |
 | `inAppPackages`, `inAppExcludes` | `[]` | Packages that are, or are not, your code in stack traces |
 | `reportSilentFlutterErrors` | `false` | Also report the errors Flutter marks silent, such as image loading failures |
 | `logger` | `debugPrint` | Where the SDK's own messages go |
 | `persistence` | `storage` | `memory` keeps nothing on the device |
 | `consent`, `cookielessMode` | `granted`, `onReject` | See below |
 | `sessionTimeoutMs`, `sessionMaxMs` | 30 minutes, 24 hours | |
-| `sendDefaultPii` | `false` | The app sends no IPs, cookies or bodies either way |
 | `transport` | `dart:io` or `fetch` | Sends each request to ingest |
 
 **Release.** Unset, it is `TASALIO_RELEASE`, else `<version>+<build number>` from the `FLUTTER_BUILD_NAME` and `FLUTTER_BUILD_NUMBER` defines where your build passes them (a Linux bundle's `version.json` otherwise), else the CI variables `GITHUB_SHA` and the like where the app can read them. On mobile, pass it: `flutter build apk --dart-define=TASALIO_RELEASE=1.4.0+12`. It must match the name your symbol and source map uploads use.
@@ -155,7 +156,19 @@ npx @tasalio/cli symbols upload build/symbols --release 1.4.0+12
 
 CI runs it on every change: the queue's bytes and the requests per 1,000 events fail past their budgets and past the base branch's plus 10%, and on a pull request every timing fails at twice the base branch's.
 
-File writes run on `dart:io`'s own threads, and a body over 64 KiB is compressed on a background isolate, so the UI isolate never waits on either. With ingest down, slow, failing or answering garbage, captures stay as fast and nothing reaches your app: `test/faults_test.dart` proves it against a local stub.
+File writes run on `dart:io`'s own threads, and a body over 16 KiB is compressed on a background isolate, so the UI isolate never waits on either. With ingest down, slow, failing or answering garbage, captures stay as fast and nothing reaches your app: `test/faults_test.dart` proves it against a local stub.
+
+## Platform setup
+
+- **Android:** a release build needs `<uses-permission android:name="android.permission.INTERNET"/>` in `android/app/src/main/AndroidManifest.xml`. Debug and profile builds get it from Flutter, so a missing one shows only in release.
+- **macOS:** the app sandbox blocks outgoing connections. Add `<key>com.apple.security.network.client</key><true/>` to both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`.
+- **iOS privacy manifest:** the SDK is pure Dart, so App Store Connect asks your app's `PrivacyInfo.xcprivacy` to declare what it collects: crash data, other diagnostic data and product interaction, used for app functionality and analytics, not for tracking; the device id (`NSPrivacyCollectedDataTypeDeviceID`), and the user id when you call `identify`, both linked to the user. The SDK calls no required-reason API of its own.
+
+## What it does not capture
+
+- Native crashes: NDK crashes on Android and signals on iOS. Dart errors are caught; a crash in platform code is not.
+- ANRs on Android and app hangs on iOS.
+- Out-of-memory kills: the system ends the process without a word to Dart.
 
 ## Support and stability
 
@@ -163,5 +176,4 @@ Flutter stable releases of the last 12 months, Flutter 3.38 / Dart 3.10 and newe
 
 ## Not supported yet
 
-- Native crashes: NDK crashes on Android and signals on iOS. Dart errors are caught; a crash in platform code is not.
 - Session replay.

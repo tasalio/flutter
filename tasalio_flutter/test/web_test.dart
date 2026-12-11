@@ -46,4 +46,16 @@ void main() {
     await Tasalio.close();
     expect((await compress('x' * 2000))!.take(2), [0x1f, 0x8b]);
   });
+
+  test('a tab writes only what it changed, so one that is behind never brings back a logout', () async {
+    final log = Log((_, _) {}, false);
+    final stale = (await Store.open(() async => '', 't', log))!;
+    final other = (await Store.open(() async => '', 't', log))!;
+    other.saveKv({'tsl_did': 'd1', 'tsl_uid': 'u1'}, const {'tsl_did', 'tsl_uid'});
+    other.saveKv({'tsl_did': 'd2'}, const {'tsl_did', 'tsl_uid'});
+    stale.saveKv({'tsl_did': 'd1', 'tsl_uid': 'u1', 'tsl_props': '{}'}, const {'tsl_props'});
+    final fresh = (await Store.open(() async => '', 't', log))!;
+    expect(fresh.kv, {'tsl_did': 'd2', 'tsl_props': '{}'});
+    await stale.close();
+  });
 }

@@ -70,6 +70,39 @@ String _message(Object error) {
   return describe(error);
 }
 
+/// How Dart prints its errors, so an error of another isolate, which arrives as that text, keeps its type and message.
+/// A null type is the pattern's first group.
+final _printed = <(RegExp, String?)>[
+  (RegExp(r'^Bad state: '), 'StateError'),
+  (RegExp(r'^Invalid argument(?:\(s\)| \([^)]*\))?: '), 'ArgumentError'),
+  (RegExp(r'^RangeError(?: \([^)]*\))?: '), 'RangeError'),
+  (RegExp(r'^Unsupported operation: '), 'UnsupportedError'),
+  (RegExp(r'^Concurrent modification during iteration'), 'ConcurrentModificationError'),
+  (RegExp(r'^Null check operator|^type .+ is not a subtype of'), 'TypeError'),
+  (RegExp(r'^Stack Overflow'), 'StackOverflowError'),
+  (RegExp(r'^Out of Memory'), 'OutOfMemoryError'),
+  (RegExp(r'^Exception: '), 'Exception'),
+  (RegExp(r"^Instance of '_?([^']+)'"), null),
+  (RegExp(r'^_?([A-Za-z]\w*(?:Error|Exception))(?:: |\b)'), null),
+];
+
+/// An uncaught error of another isolate, which arrives as the text it printed.
+class IsolateError implements Exception {
+  factory IsolateError(String text) {
+    for (final (re, type) in _printed) {
+      final m = re.firstMatch(text);
+      if (m != null) return IsolateError._(type ?? m[1]!, m[0]!.endsWith(': ') ? text.substring(m.end) : text);
+    }
+    return IsolateError._('RemoteError', text);
+  }
+  IsolateError._(this.type, this.message);
+  final String type;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// An obfuscated or minified build renames types, so known ones are named by what they are.
 final _renamed = '$FlutterError' != 'FlutterError';
 final _known = <(bool Function(Object), String)>[
@@ -92,6 +125,7 @@ final _known = <(bool Function(Object), String)>[
 ];
 
 String _type(Object error) {
+  if (error is IsolateError) return error.type;
   if (_renamed) {
     for (final (test, name) in _known) {
       if (test(error)) return name;

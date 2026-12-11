@@ -621,7 +621,7 @@ void main() {
   group('responses.json', () {
     // A row with a `fault` is played against a socket that misbehaves that way, in test/faults_test.dart.
     for (final c in cases('responses', 'cases').where((c) => c['fault'] == null)) {
-      test(c['name'], () {
+      test(c['name'], () async {
         final want = {...c, ...?(c['client'] as Map?)};
         final h = {
           for (final MapEntry(:key, :value) in ((c['headers'] as Map?) ?? const {}).entries)
@@ -635,6 +635,20 @@ void main() {
         expect(d.network, want['wait'] == 'network');
         if (c['categories'] != null) expect(held(c['endpoint'] == '/v1/errors' ? const ['error'] : const ['event', 'identify'], d.categories), c['categories']);
         if (c['billing'] != null) expect(d.billing, c['billing']);
+        if (c['surface'] case final String surface) {
+          final said = <String>[];
+          final q = Dispatcher(
+              send: (_, _, _) async => (status: c['status'] as int, body: c['body'], retryAfter: 0, categories: '', html: false, cut: false),
+              log: Log((_, m) => said.add(m), false),
+              maxQueueSize: 10,
+              maxBytes: 1 << 20,
+              added: (_) {},
+              removed: (_) {});
+          q.push(c['endpoint'] == '/v1/errors' ? 'error' : 'event', '{}');
+          await q.flush();
+          q.dispose();
+          expect(said.join('\n'), contains(surface));
+        }
       });
     }
   });

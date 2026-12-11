@@ -1,17 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:tasalio_flutter/src/data.dart' hide matches;
 import 'package:tasalio_flutter/src/io.dart';
 import 'package:tasalio_flutter/src/queue.dart';
 import 'package:tasalio_flutter/src/stack.dart';
+import 'package:tasalio_flutter/src/version.dart';
 import 'package:tasalio_flutter/tasalio_flutter.dart';
+import 'package:tasalio_http/tasalio_http.dart';
 
 Map<String, dynamic> contract(String name) => jsonDecode(File('../spec/contracts/$name.json').readAsStringSync()) as Map<String, dynamic>;
 
@@ -20,16 +25,19 @@ class Ingest {
   final sent = <Map>[];
   var offline = false;
   final agents = <String, String?>{};
+  final reports = <Map>[];
   var config = '{}';
+  Future<String>? configLater;
   Future<TasalioReply> client(String method, Uri url, Map<String, String> headers, List<int> body) async {
     agents[url.path] = '${headers['User-Agent']} | ${headers['Authorization']}';
-    if (url.path == '/v1/config') return (status: 200, headers: <String, String>{}, body: config);
+    if (url.path == '/v1/config') return (status: 200, headers: {'cache-control': 'public, max-age=60'}, body: await (configLater ?? Future.value(config)));
     if (offline) throw const SocketException('Network is unreachable');
     final raw = headers['Content-Encoding'] == 'gzip' ? gzip.decode(body) : body;
     final json = jsonDecode(utf8.decode(raw)) as Map;
     for (final k in ['batch', 'identify', 'errors']) {
       sent.addAll(((json[k] as List?) ?? const []).cast<Map>());
     }
+    if (json['client_report'] case final Map report) reports.add(report);
     return (status: 202, headers: <String, String>{}, body: '{"received":1,"rejected":0,"errors":[]}');
   }
 
@@ -39,16 +47,20 @@ class Ingest {
 
 TasalioOptions options(Ingest ingest,
         {bool defaults = false,
+        int maxQueueSize = 1000,
         List<Pattern> targets = const [],
         double? eventSampleRate,
         String key = 'tsl_pk_test',
         String? release,
         int maxErrorsPerMinute = 100,
+        int sessionTimeoutMs = 1800000,
         TasalioConsent consent = TasalioConsent.granted}) =>
     TasalioOptions(
       key: key,
       release: release,
       maxErrorsPerMinute: maxErrorsPerMinute,
+      sessionTimeoutMs: sessionTimeoutMs,
+      maxQueueSize: maxQueueSize,
       consent: consent,
       eventSampleRate: eventSampleRate,
       host: 'https://ingest.test',
@@ -573,7 +585,7 @@ void main() {
   });
 
   test('the queue is capped by bytes as well as count, and errors are the last to go', () {
-    final d = Dispatcher(send: (_, _, _) async => noReply, log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 100, added: (_) {}, removed: (_) {});
+    final d = Dispatcher(send: (_, _, _) async => (status: 0, body: null, retryAfter: 0, categories: '', html: false, cut: false), log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 100, added: (_) {}, removed: (_) {});
     d.push('error', '{"e":"${'x' * 30}"}');
     for (var i = 0; i < 5; i++) {
       d.push('event', '{"n":"${'y' * 20}"}');
@@ -666,6 +678,221 @@ void main() {
     expect(h['baggage'], 'vendor=1,tasalio.device_id=${Tasalio.getDeviceId()},tasalio.session_id=${Tasalio.getSessionId()}');
     expect(Tasalio.traceHeaders(Uri.parse('https://payments.test/charge')), isEmpty);
     expect(Tasalio.traceHeaders(Uri.parse('https://ingest.test/v1/batch')), isEmpty);
+  });
+
+  test('a target matches its host and subdomains, never a host that only contains it', () async {
+    await Tasalio.init(options: options(Ingest(), targets: ['api.shop.test', RegExp(r'^https://cdn\.test/api/')])).ready;
+    for (final (url, sent) in [
+      ('https://api.shop.test/cart', true),
+      ('https://eu.api.shop.test/cart', true),
+      ('https://api.shop.test.evil.io/cart', false),
+      ('https://xapi.shop.test/cart', false),
+      ('https://cdn.test/api/x', true),
+      ('https://cdn.test/img/api.shop.test', false),
+    ]) {
+      expect(Tasalio.traceHeaders(Uri.parse(url)).containsKey('traceparent'), sent, reason: url);
+    }
+  });
+
+  test('traceparent names the span the screen\'s records carry, and events carry that trace', () async {
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest, targets: ['api.shop.test'])).ready;
+    Tasalio.screen('cart');
+    final parent = Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'))['traceparent']!.split('-');
+    Tasalio.track('checkout_started');
+    Tasalio.captureMessage('boom');
+    await Tasalio.flush();
+    for (final r in [ingest.event('checkout_started')!, ingest.event(r'$screen')!, ingest.errors.single]) {
+      expect([r['trace_id'], r['span_id']], [parent[1], parent[2]]);
+    }
+  });
+
+  test('the screen event carries the trace and span a request sent on that screen names as its parent', () async {
+    final ingest = Ingest();
+    await Tasalio.init(options: options(ingest, targets: ['api.shop.test'])).ready;
+    Tasalio.screen('cart');
+    late List<String> parent;
+    await TasalioHttpClient(MockClient((req) async {
+      parent = req.headers['traceparent']!.split('-');
+      return http.Response('', 204);
+    })).get(Uri.parse('https://api.shop.test/cart'));
+    await Tasalio.flush();
+    final screen = ingest.event(r'$screen')!;
+    expect([screen['trace_id'], screen['span_id']], [parent[1], parent[2]]);
+  });
+
+  test('a session that ends, by idle timeout or reset, starts a new trace', () async {
+    await Tasalio.init(options: options(Ingest(), targets: ['api.shop.test'], sessionTimeoutMs: 50)).ready;
+    String trace() => Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'))['traceparent']!.split('-')[1];
+    final first = (trace(), Tasalio.getSessionId());
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    final idle = (trace(), Tasalio.getSessionId());
+    expect(idle.$2, isNot(first.$2));
+    expect(idle.$1, isNot(first.$1));
+    Tasalio.reset();
+    expect(trace(), isNot(idle.$1));
+  });
+
+  test('before storage is read a request carries traceparent and keeps its own baggage; identity waits', () async {
+    final storage = Completer<String>();
+    Tasalio.storageDirectory = () => storage.future;
+    final c = Tasalio.init(options: options(Ingest(), targets: ['api.shop.test']));
+    final early = Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'), 'vendor=1');
+    expect(early.keys, ['traceparent']);
+    storage.complete(dir.path);
+    await c.ready;
+    expect(Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'))['traceparent'], early['traceparent']);
+    expect(Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'), 'vendor=1,tasalio.device_id=old')['baggage'],
+        'vendor=1,tasalio.device_id=${Tasalio.getDeviceId()},tasalio.session_id=${Tasalio.getSessionId()}');
+  });
+
+  test('a call made before storage is read keeps the time and trace it was made at', () async {
+    final storage = Completer<String>();
+    Tasalio.storageDirectory = () => storage.future;
+    final ingest = Ingest();
+    final c = Tasalio.init(options: options(ingest, targets: ['api.shop.test']));
+    final made = DateTime.now();
+    Tasalio.track('early');
+    final parent = Tasalio.traceHeaders(Uri.parse('https://api.shop.test/cart'))['traceparent']!.split('-');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    Tasalio.screen('later');
+    storage.complete(dir.path);
+    await c.ready;
+    await Tasalio.flush();
+    final early = ingest.event('early')!;
+    expect(DateTime.parse(early['timestamp'] as String).difference(made).inMilliseconds, lessThan(200));
+    expect([early['trace_id'], early['span_id']], [parent[1], parent[2]]);
+    expect(early['context'].containsKey(r'$screen_name'), false);
+  });
+
+  test('calls that overflow the wait for storage are counted', () async {
+    final storage = Completer<String>();
+    Tasalio.storageDirectory = () => storage.future;
+    final ingest = Ingest();
+    final c = Tasalio.init(options: options(ingest, maxQueueSize: 2));
+    for (final name in ['a', 'b', 'c']) {
+      Tasalio.track(name);
+    }
+    storage.complete(dir.path);
+    await c.ready;
+    await Tasalio.flush();
+    expect(ingest.sent.map((e) => e['name']), ['b', 'c']);
+    expect(ingest.reports.expand((r) => r['discarded'] as List? ?? const []), [
+      {'reason': 'queue_overflow', 'category': 'event', 'quantity': 1},
+    ]);
+  });
+
+  test('nothing is sent before remote config answers, and a kill switch deletes the stored queue', () async {
+    final ingest = Ingest();
+    final config = Completer<String>();
+    ingest.configLater = config.future;
+    final c = Tasalio.init(options: options(ingest));
+    Tasalio.captureMessage('before the answer');
+    Tasalio.track('queued');
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    config.complete('{"enabled":false}');
+    await c.ready;
+    expect(await Tasalio.flush(), true);
+    expect(ingest.sent, isEmpty);
+    await c.save();
+    expect(Directory('${dir.path}/tasalio_queue').listSync(), isEmpty);
+  });
+
+  test('a config that no longer turns something off gives the code its value back', () async {
+    final first = Ingest()..config = '{"services":{"errors":false},"error_sample_rate":0}';
+    await Tasalio.init(options: options(first)).ready;
+    Tasalio.captureMessage('off');
+    await Tasalio.flush();
+    expect(first.errors, isEmpty);
+    await Tasalio.close();
+    final second = Ingest()..config = '{}';
+    await Tasalio.init(options: options(second)).ready;
+    Tasalio.captureMessage('on again');
+    await Tasalio.flush();
+    expect(second.errors.single['exceptions'][0]['value'], 'on again');
+  });
+
+  test('an engine brought to the front claims storage: the owner writes what it owes and lets go', () async {
+    final log = Log((_, _) {}, false);
+    var lost = 0;
+    final first = (await Store.open(() async => dir.path, 't', log, onLost: () => lost++))!;
+    final second = (await Store.open(() async => dir.path, 't', log))!;
+    first.saveKv({'tsl_did': 'd1', 'tsl_uid': 'u1'}, const {});
+    first.add('event', '{"n":1}');
+    expect(await second.claim(), true);
+    expect((first.writable, second.writable, lost), (false, true, 1));
+    expect(second.kv, {'tsl_did': 'd1', 'tsl_uid': 'u1'});
+    expect(second.queue.map((r) => r.$3), ['{"n":1}']);
+    second.saveKv({'tsl_did': 'd2'}, const {'tsl_did', 'tsl_uid'});
+    await second.close();
+    await first.close();
+    expect(jsonDecode(File('${dir.path}/tasalio.json').readAsStringSync()), {'tsl_did': 'd2'});
+  });
+
+  test('the engine on screen takes storage from a background engine that opened it first, so its logout is kept', () async {
+    final background = (await Store.open(() async => dir.path, 'push', Log((_, _) {}, false)))!;
+    background.saveKv({'tsl_did': 'd-push', 'tsl_uid': 'u1'}, const {});
+    await background.settle();
+    life(AppLifecycleState.resumed);
+    await Tasalio.init(options: options(Ingest())).ready;
+    expect((background.writable, Tasalio.getDeviceId()), (false, 'd-push'));
+    Tasalio.reset();
+    await Tasalio.client!.save();
+    expect(jsonDecode(File('${dir.path}/tasalio.json').readAsStringSync()).containsKey('tsl_uid'), false);
+    await background.close();
+  });
+
+  test('an owner too busy to answer at once keeps its storage', () async {
+    final ready = ReceivePort(), exit = ReceivePort();
+    await Isolate.spawn(_busyOwner, (ready.sendPort, dir.path), onExit: exit.sendPort);
+    expect(await ready.first, true);
+    final second = (await Store.open(() async => dir.path, 't', Log((_, _) {}, false)))!;
+    expect(second.writable, false);
+    await second.close();
+    await exit.first;
+  });
+
+  test('without a binding, as in an isolate the app spawned, flush and close answer and no session starts', () async {
+    final result = ReceivePort();
+    await Isolate.spawn(_withoutBinding, (result.sendPort, dir.path));
+    expect(await result.first.timeout(const Duration(seconds: 10)), [true, true, null]);
+  });
+
+  test('an error of another isolate keeps its type and message', () {
+    for (final (text, type, value) in [
+      ('Bad state: no cart', 'StateError', 'no cart'),
+      ('Invalid argument(s): id', 'ArgumentError', 'id'),
+      ('FormatException: bad json', 'FormatException', 'bad json'),
+      ('Exception: boom', 'Exception', 'boom'),
+      ("Instance of 'CartFull'", 'CartFull', "Instance of 'CartFull'"),
+      ('Null check operator used on a null value', 'TypeError', 'Null check operator used on a null value'),
+      ('something else', 'RemoteError', 'something else'),
+    ]) {
+      final top = exceptionsOf(IsolateError(text), StackTrace.empty, none).exceptions.first;
+      expect([top['type'], top['value']], [type, value], reason: text);
+    }
+  });
+
+  test('a stale record left by an earlier launch is counted', () {
+    final d = Dispatcher(send: (_, _, _) async => (status: 0, body: null, retryAfter: 0, categories: '', html: false, cut: false), log: Log((_, _) {}, false), maxQueueSize: 10, maxBytes: 1 << 20, added: (_) {}, removed: (_) {});
+    d.adopt([('a', 'event', '{"timestamp":"2020-01-01T00:00:00.000Z"}'), ('b', 'error', '{"cut')]);
+    expect(d.body(d.routes[1], const []).body, contains('"discarded":[{"reason":"send_error","category":"event","quantity":1},{"reason":"invalid","category":"error","quantity":1}]'));
+    d.dispose();
+  });
+
+  test('a full queue evicts its oldest event without going over the whole queue', () {
+    final d = Dispatcher(send: (_, _, _) async => (status: 0, body: null, retryAfter: 0, categories: '', html: false, cut: false), log: Log((_, _) {}, false), maxQueueSize: 10000, maxBytes: 1 << 30, added: (_) {}, removed: (_) {});
+    final watch = Stopwatch()..start();
+    for (var i = 0; i < 20000; i++) {
+      d.push('event', '{}');
+    }
+    expect(watch.elapsedMilliseconds, lessThan(1500));
+    expect(d.size, 10000);
+    d.dispose();
+  });
+
+  test('the spec version the SDK sends is the vendored one', () {
+    expect(specVersion, File('../spec/VERSION').readAsStringSync().trim());
   });
 
   test('every request to ingest names the SDK in User-Agent and carries the key as a bearer token', () async {
@@ -803,3 +1030,27 @@ class Wrapped implements Exception {
 
 /// flutter_test answers every dart:io request with a 400; this lets one test reach a local server.
 class _RealHttp extends HttpOverrides {}
+
+Future<void> _busyOwner((SendPort, String) args) async {
+  final (ready, path) = args;
+  final store = await Store.open(() async => path, 't', Log((_, _) {}, false));
+  ready.send(store?.writable);
+  final end = DateTime.now().add(const Duration(seconds: 1));
+  while (DateTime.now().isBefore(end)) {}
+  await store?.close();
+}
+
+Future<void> _withoutBinding((SendPort, String) args) async {
+  final (result, path) = args;
+  Tasalio.storageDirectory = () async => path;
+  Tasalio.build = () => null;
+  Tasalio.init(
+      options: TasalioOptions(
+          key: 'tsl_pk_test',
+          host: 'https://ingest.test',
+          defaultIntegrations: false,
+          logger: (_, _) {},
+          transport: (_, _, _, _) async => (status: 202, headers: <String, String>{}, body: '{}')));
+  Tasalio.track('from_an_isolate');
+  result.send([await Tasalio.flush(), await Tasalio.close(1000), Tasalio.getSessionId()]);
+}

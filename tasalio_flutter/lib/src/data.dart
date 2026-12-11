@@ -59,7 +59,7 @@ const redactMinBytes = 8;
 /// contracts/redact-patterns.json, in its order: the pattern, what a match becomes, and the check it must pass.
 final redactPatterns = <(RegExp, String, String?)>[
   (RegExp(r'-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----|[\s\S]*$)'), '[Filtered]', null),
-  (RegExp(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@'), r'$1[Filtered]@', null),
+  (RegExp(r'([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]*:[^/\s?#]*@'), r'$1[Filtered]@', null),
   (
     RegExp(r'''([?&#;][^=&#\s]*(?:token|passw|pwd|secret|api[_-]?key|access[_-]?key|signature|credential|auth)[^=&#\s]*=|[?&#;](?:sig|key|code)=)[^&#\s"'<>]+''',
         caseSensitive: false),
@@ -231,7 +231,10 @@ bool _iban(String text) {
 }
 
 final _checks = <String, bool Function(Match m, String text)>{
-  'credential': (m, _) => RegExp(r'[0-9._~+/=-]').hasMatch(m[2] ?? ''),
+  'credential': (m, _) {
+    final g = m[2] ?? '';
+    return RegExp(r'[0-9._~+/=-]').hasMatch(g) || (RegExp('[A-Z]').hasMatch(g.substring(1)) && RegExp('[a-z]').hasMatch(g));
+  },
   'luhn': (m, text) =>
       !RegExp(r'\d\.$').hasMatch(text.substring(0, m.start)) && !RegExp(r'^\.\d').hasMatch(text.substring(m.end)) && _luhn(m[0]!),
   'iban_mod97': (m, _) => _iban(m[0]!),
@@ -411,6 +414,18 @@ Props campaign(String url) {
     }
   }
   return out;
+}
+
+/// spec section 4.4: a string is a host that matches itself and its subdomains, never a host that only contains it;
+/// a `RegExp` is tested against the whole URL.
+bool aimedAt(List<Pattern> targets, Uri url) {
+  final host = url.host.toLowerCase();
+  return targets.any((t) {
+    if (t is RegExp) return t.hasMatch('$url');
+    if (t is! String || t.trim().isEmpty) return false;
+    final want = (Uri.tryParse(t.contains('://') ? t : 'x://$t')?.host ?? t).toLowerCase();
+    return want.isNotEmpty && (host == want || host.endsWith('.$want'));
+  });
 }
 
 bool matches(List<Pattern> patterns, String value) => patterns.any((p) {

@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 
 import 'data.dart';
 import 'options.dart';
+import 'stack.dart';
 
 const _os = {'android': 'Android', 'ios': 'iOS', 'macos': 'macOS', 'linux': 'Linux', 'windows': 'Windows', 'fuchsia': 'Fuchsia'};
 
@@ -122,10 +123,10 @@ String? bundleVersion() {
   }
 }
 
-/// gzip; a large body is compressed on a background isolate so it never costs a frame.
+/// gzip; a body over 16 KiB is compressed on a background isolate so it never costs a frame (spec section 27).
 Future<List<int>?> compress(String body) {
   List<int> zip() => gzip.encode(utf8.encode(body));
-  if (body.length < 65536) return Future.value(zip());
+  if (body.length <= 16384) return Future.value(zip());
   return Isolate.run(zip).then<List<int>?>((v) => v, onError: (Object _) => zip());
 }
 
@@ -233,22 +234,51 @@ void _excludeFromBackup(String path) {
   }
 }
 
+/// Reports the uncaught errors of an isolate the app spawned until it exits or the returned function is called.
+void Function() watchErrors(Object isolate, void Function(Object error, StackTrace stack) report, void Function() ended) {
+  final target = isolate as Isolate;
+  late final RawReceivePort errors, exit;
+  void stop() {
+    ended();
+    try {
+      target.removeErrorListener(errors.sendPort);
+    } catch (_) {
+      // the isolate has already ended
+    }
+    errors.close();
+    exit.close();
+  }
+
+  errors = RawReceivePort((Object? message) {
+    if (message is! List || message.length != 2) return;
+    report(IsolateError(str(message[0])), StackTrace.fromString(str(message[1] ?? '')));
+  });
+  exit = RawReceivePort((_) => stop());
+  target.addErrorListener(errors.sendPort);
+  target.addOnExitListener(exit.sendPort);
+  return stop;
+}
+
 /// Identity in `tasalio.json` and each unsent record in a file of its own under `tasalio_queue/`, so queueing
 /// writes one small file and leaves the rest alone. A record's file carries the tag of the key and host it was
 /// made for, and is only read back for them. One engine or process owns the folder at a time; another reads the
-/// identity once and keeps its own records in memory.
+/// identity once and keeps its own records in memory, until it [claim]s the folder.
 class Store {
-  Store._(this._dir, this._tag, this.kv, this.queue, this.writable, this.lost, this._log, this._release);
+  Store._(this._dir, this._tag, this._log, this._lost);
   final String _dir;
   final String _tag;
-  final Map<String, String> kv;
-  final List<(String, String, String)> queue;
-  final bool writable;
+  final Log _log;
+  final void Function()? _lost;
+  final kv = <String, String>{};
+  final queue = <(String, String, String)>[];
+  var writable = false;
 
   /// The identity file was there and could not be parsed: it starts afresh, and this is not a first launch.
-  final bool lost;
-  final Log _log;
-  final void Function() _release;
+  var lost = false;
+  late final _name = 'tasalio:$_dir';
+  late final _isolateName = 'tasalio:$_dir#isolate';
+  RawReceivePort? _port;
+  RandomAccessFile? _lock;
   var _chain = Future<void>.value();
   var _seq = 0;
 
@@ -260,37 +290,108 @@ class Store {
   var _busy = false;
 
   /// Null when the storage is there and cannot be read, as before a phone's first unlock: that is not an empty
-  /// storage, and nothing may be made up or written in its place.
-  static Future<Store?> open(Future<String> Function() where, String tag, Log log) async {
-    final dir = await unbacked(await where().timeout(const Duration(seconds: 5)), android: Platform.isAndroid);
-    final name = 'tasalio:$dir';
-    final port = RawReceivePort((Object? m) {
-      if (m is SendPort) m.send(true);
-    });
-    RandomAccessFile? lock;
-    void release() {
-      if (IsolateNameServer.lookupPortByName(name) == port.sendPort) IsolateNameServer.removePortNameMapping(name);
-      port.close();
-      lock?.closeSync();
-    }
+  /// storage, and nothing may be made up or written in its place. [onLost] runs when another engine claims the
+  /// folder, while this one can still write.
+  static Future<Store?> open(Future<String> Function() where, String tag, Log log,
+      {void Function()? onLost, void Function(Map<String, String> kv)? onChange}) async {
+    final store = Store._(await unbacked(await where().timeout(const Duration(seconds: 5)), android: Platform.isAndroid), tag, log, onLost);
+    if (!await store._readKv()) return null;
+    store.writable = await store._own();
+    if (store.writable) await store._readQueue();
+    return store;
+  }
 
-    var owner = IsolateNameServer.registerPortWithName(port.sendPort, name);
-    if (!owner) {
-      final alive = Completer<bool>();
-      final reply = RawReceivePort((_) => alive.isCompleted ? null : alive.complete(true));
-      IsolateNameServer.lookupPortByName(name)?.send(reply.sendPort);
-      if (!await alive.future.timeout(const Duration(milliseconds: 300), onTimeout: () => false)) {
-        IsolateNameServer.removePortNameMapping(name);
-        owner = IsolateNameServer.registerPortWithName(port.sendPort, name);
+  /// Takes the folder when no live engine of this process has it and no other process holds its lock.
+  Future<bool> _own() async {
+    final port = _port ??= RawReceivePort((Object? m) => m is SendPort ? _handoff(m) : null);
+    if (!IsolateNameServer.registerPortWithName(port.sendPort, _name)) {
+      if (await _alive()) {
+        _release();
+        return false;
       }
+      IsolateNameServer.removePortNameMapping(_name);
+      if (!IsolateNameServer.registerPortWithName(port.sendPort, _name)) {
+        _release();
+        return false;
+      }
+    }
+    IsolateNameServer.removePortNameMapping(_isolateName);
+    IsolateNameServer.registerPortWithName(Isolate.current.controlPort, _isolateName);
+    try {
+      final lock = _lock = await File('$_dir/tasalio.lock').open(mode: FileMode.append);
+      await lock.lock(FileLock.exclusive);
+      return true;
+    } catch (e) {
+      _log.debug('another app process holds the storage, so this one keeps its records in memory: $e');
+      _release();
+      return false;
+    }
+  }
+
+  /// The owner's isolate answers an immediate ping however busy its event loop is; only one that ended is silent.
+  Future<bool> _alive() async {
+    final control = IsolateNameServer.lookupPortByName(_isolateName);
+    if (control == null) return true;
+    final answered = Completer<bool>();
+    final reply = RawReceivePort((_) => answered.isCompleted ? null : answered.complete(true));
+    Isolate(control).ping(reply.sendPort, priority: Isolate.immediate);
+    final alive = await answered.future.timeout(const Duration(milliseconds: 300), onTimeout: () => false);
+    reply.close();
+    return alive;
+  }
+
+  void _release() {
+    final port = _port;
+    if (port != null && IsolateNameServer.lookupPortByName(_name) == port.sendPort) {
+      IsolateNameServer.removePortNameMapping(_name);
+      IsolateNameServer.removePortNameMapping(_isolateName);
+    }
+    port?.close();
+    _port = null;
+    _lock?.closeSync();
+    _lock = null;
+  }
+
+  /// Another engine claims the folder: what this one owes is written, then it lets go and answers.
+  void _handoff(SendPort to) {
+    if (writable) {
+      _lost?.call();
+      writable = false;
+      _pass();
+    }
+    _chain.whenComplete(() {
+      _release();
+      to.send(true);
+    });
+  }
+
+  /// Takes the folder from the engine that has it, once that one has written what it owes, and reads the identity
+  /// and the queue again as it left them. An owner that is alive and does not let go keeps it.
+  Future<bool> claim() async {
+    if (writable) return true;
+    final owner = IsolateNameServer.lookupPortByName(_name);
+    if (owner != null) {
+      final done = Completer<void>();
+      final reply = RawReceivePort((_) => done.isCompleted ? null : done.complete());
+      owner.send(reply.sendPort);
+      await done.future.timeout(const Duration(seconds: 5), onTimeout: () {});
       reply.close();
     }
-    final kv = <String, String>{};
-    final queue = <(String, String, String)>[];
-    var lost = false;
-    final file = File('$dir/tasalio.json');
+    if (!await _own()) return false;
+    if (!await _readKv()) {
+      _release();
+      return false;
+    }
+    await _readQueue();
+    return writable = true;
+  }
+
+  Future<bool> _readKv() async {
+    kv.clear();
+    lost = false;
+    final file = File('$_dir/tasalio.json');
     try {
-      await Directory('$dir/tasalio_queue').create(recursive: true);
+      await Directory('$_dir/tasalio_queue').create(recursive: true);
       try {
         kv.addAll((jsonDecode(await file.readAsString()) as Map).map((k, v) => MapEntry('$k', '$v')));
       } on PathNotFoundException {
@@ -301,49 +402,41 @@ class Store {
         lost = true;
       }
     } on FileSystemException catch (e) {
-      log.debug('storage cannot be read now: $e');
-      release();
-      return null;
+      _log.debug('storage cannot be read now: $e');
+      return false;
     }
-    if (owner) {
-      try {
-        lock = await File('$dir/tasalio.lock').open(mode: FileMode.append);
-        await lock.lock(FileLock.exclusive);
-      } catch (e) {
-        log.debug('another app process holds the storage, so this one keeps its records in memory: $e');
-        owner = false;
-      }
-    }
-    if (owner) {
-      _excludeFromBackup('$dir/tasalio_queue');
-      final old = DateTime.now().subtract(maxAge).millisecondsSinceEpoch;
-      try {
-        final names = [await for (final f in Directory('$dir/tasalio_queue').list()) if (f is File) f.uri.pathSegments.last]..sort();
-        for (final n in names) {
-          final parts = n.split('.');
-          final path = '$dir/tasalio_queue/$n';
-          try {
-            // A file of another key or host waits for its own client, for as long as the server would take it.
-            if (parts.length == 3 && parts[1] != tag) {
-              if ((int.tryParse(n.split('-').first) ?? 0) < old) await File(path).delete();
-            } else {
-              queue.add((n, parts.last, await File(path).readAsString()));
-            }
-          } catch (e) {
-            log.debug('a stored record could not be read and is left out: $e');
+    return true;
+  }
+
+  Future<void> _readQueue() async {
+    queue.clear();
+    _excludeFromBackup('$_dir/tasalio_queue');
+    final old = DateTime.now().subtract(maxAge).millisecondsSinceEpoch;
+    try {
+      final names = [await for (final f in Directory('$_dir/tasalio_queue').list()) if (f is File) f.uri.pathSegments.last]..sort();
+      for (final n in names) {
+        final parts = n.split('.');
+        final path = '$_dir/tasalio_queue/$n';
+        try {
+          // A file of another key or host waits for its own client, for as long as the server would take it.
+          if (parts.length == 3 && parts[1] != _tag) {
+            if ((int.tryParse(n.split('-').first) ?? 0) < old) await File(path).delete();
+          } else {
+            queue.add((n, parts.last, await File(path).readAsString()));
           }
+        } catch (e) {
+          _log.debug('a stored record could not be read and is left out: $e');
         }
-      } catch (e) {
-        log.debug('the stored queue could not be listed: $e');
       }
+    } catch (e) {
+      _log.debug('the stored queue could not be listed: $e');
     }
-    if (!owner) release();
-    return Store._(dir, tag, kv, queue, owner, lost, log, owner ? release : () {});
   }
 
   void _run(Future<void> Function() op) => _chain = _chain.then((_) => op()).catchError((Object e) => _log.debug('storage could not be written: $e'));
 
-  void saveKv(Map<String, String> kv) {
+  /// One engine writes, so the whole identity goes as it is.
+  void saveKv(Map<String, String> kv, Set<String> changed) {
     if (!writable) return;
     final text = kv.isEmpty ? null : jsonEncode(kv);
     _run(() async {

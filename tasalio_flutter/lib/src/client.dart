@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -48,6 +47,29 @@ String? detectRelease(String? given, [String? Function(String name) read = env])
     _usable(given) ?? _usable(_envRelease) ?? Tasalio.build() ?? [for (final k in _releaseVars) _usable(read(k), k)].nonNulls.firstOrNull;
 
 typedef _Trace = ({String id, String span, bool sampled, String? state});
+
+/// When a call was made, and the trace and screen it was made in: a call that waits for storage is recorded as made then.
+typedef _Then = ({DateTime at, _Trace trace, String? screen});
+
+/// The engine's lifecycle, or null without a binding (an isolate the app spawned) or before the first report.
+AppLifecycleState? get _state {
+  try {
+    return WidgetsBinding.instance.lifecycleState;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// On screen. An engine without a view, such as a push or `workmanager` handler's, never is.
+bool get _foreground {
+  final s = _state;
+  if (s != null) return s == AppLifecycleState.resumed || s == AppLifecycleState.inactive;
+  try {
+    return PlatformDispatcher.instance.views.isNotEmpty;
+  } catch (_) {
+    return false;
+  }
+}
 
 /// A named piece of setup that may return its teardown (spec section 13).
 class TasalioIntegration {
@@ -126,7 +148,8 @@ class TasalioClient {
     _redact = _o.redactedKeys;
     _errorRate = _rate(_o.errorSampleRate, 'errorSampleRate');
     _eventRate = _rate(_o.eventSampleRate, 'eventSampleRate');
-    _tracesRate = _rate(_o.tracesSampleRate ?? double.tryParse(_envTracesRate), 'tracesSampleRate');
+    _tracesRate = _rate(_tracesGiven, 'tracesSampleRate');
+    _code = (error: _errorRate, event: _eventRate, traces: _tracesRate);
     _app = (include: _o.inAppPackages.toSet(), exclude: _o.inAppExcludes.toSet());
     _trace = _newTrace();
     final key = _o.key ?? '';
@@ -150,6 +173,7 @@ class TasalioClient {
         removed: _unstored);
     _waiting = [];
     _release = _guard<String?>('release', () => detectRelease(_o.release));
+    _d!.gate = _configured.future;
     _d!.context = jsonEncode({r'$lib': lib, r'$lib_version': sdkVersion, r'$spec': specVersion, r'$environment': _o.environment, r'$release': ?_release});
     // The error handlers go in before anything waits, so an error while storage is read is still caught.
     if (_o.defaultIntegrations) use(TasalioIntegration.errors());
@@ -167,13 +191,21 @@ class TasalioClient {
   Redact _r = (keys: const [], values: const []);
   late final InApp _app;
   late double _errorRate, _eventRate, _tracesRate;
+  late final double? _tracesGiven = _o.tracesSampleRate ?? double.tryParse(_envTracesRate);
+
+  /// The rates the code set, which remote config may lower and give back.
+  late final ({double error, double event, double traces}) _code;
   late bool _errors = _o.errors, _events = _o.events;
   late final String _host = _o.host.replaceFirst(RegExp(r'/+$'), '');
   late final TasalioScope _page = TasalioScope._(this);
   late _Trace _trace;
   Dispatcher? _d;
-  List<void Function()>? _waiting;
+
+  /// Calls made before storage was read, with the category a dropped one is counted under.
+  List<(void Function(), String?, _Then)>? _waiting;
+  _Then? _then;
   final _go = Completer<void>();
+  final _configured = Completer<void>();
   Future<bool>? _closing;
   String? _release;
 
@@ -193,6 +225,9 @@ class TasalioClient {
   var _announce = false, _launched = false;
   Store? _store;
   final _kv = <String, String>{};
+
+  /// Keys changed since the last save: a browser tab writes only these over what other tabs stored.
+  final _changed = <String>{};
   String? _ses;
   Timer? _saveTimer;
   final _seen = Expando<bool>();
@@ -213,6 +248,9 @@ class TasalioClient {
   /// An unhandled error is being recorded: its record is on disk before the capture returns.
   var _fatal = false;
 
+  /// Remote config switched sending off: nothing is owed, so `flush` and `close` answer true.
+  var _off = false;
+
   /// Completes once storage is read and remote config has answered or failed.
   Future<void> ready = Future.value();
 
@@ -222,48 +260,109 @@ class TasalioClient {
     return 1;
   }
 
-  /// Each step stands alone: one that fails costs its own part and never the error handlers.
+  /// Each step stands alone: one that fails costs its own part and never the error handlers, and the calls that
+  /// waited run whatever happened.
   Future<void> _start() async {
-    await _previous;
-    if (!_memory) {
-      var store = await _read();
-      final state = WidgetsBinding.instance.lifecycleState;
-      // A launch in the background before the phone's first unlock: its storage is there, and opens with the app.
-      if (store == null && state != null && state != AppLifecycleState.resumed && _closing == null) {
-        _log.debug('storage cannot be read yet, so calls wait until the app is opened');
-        final front = _front = Completer<void>();
-        final listener = AppLifecycleListener(onStateChange: (s) => s != AppLifecycleState.resumed || front.isCompleted ? null : front.complete());
-        await front.future;
-        listener.dispose();
-        if (_closing == null) store = await _read();
+    try {
+      await _previous;
+      if (!_memory) await _openStorage();
+      _guard('consent', () => _begin(_kv['tsl_consent']));
+      _guard('remote config', _cachedConfig);
+      for (final i in [if (_o.defaultIntegrations) TasalioIntegration.lifecycle(), ..._o.integrations]) {
+        use(i);
       }
-      if (store == null) {
-        _log.warn('storage cannot be read, so this launch keeps nothing and sends without a device id');
-        _memory = true;
-      } else {
-        _store = store;
-        _kv.addAll(store.kv);
+    } catch (e) {
+      _log.warn('starting failed inside the SDK: ${describe(e)}');
+    } finally {
+      final calls = _waiting ?? const [];
+      _waiting = null;
+      _go.complete();
+      _replaying = true;
+      for (final (fn, _, then) in calls) {
+        _then = then;
+        _guard('a call made before start', fn);
       }
+      _then = null;
+      _replaying = false;
     }
-    _guard('consent', () => _begin(_kv['tsl_consent']));
-    for (final i in [if (_o.defaultIntegrations) TasalioIntegration.lifecycle(), ..._o.integrations]) {
-      use(i);
-    }
-    final calls = _waiting ?? const [];
-    _waiting = null;
-    _go.complete();
-    _replaying = true;
-    for (final fn in calls) {
-      _guard('a call made before start', fn);
-    }
-    _replaying = false;
     await _config();
   }
+
+  Future<void> _openStorage() async {
+    var store = await _read();
+    final state = _state;
+    // A launch in the background before the phone's first unlock: its storage is there, and opens with the app.
+    if (store == null && state != null && state != AppLifecycleState.resumed && _closing == null) {
+      _log.debug('storage cannot be read yet, so calls wait until the app is opened');
+      final front = _front = Completer<void>();
+      final listener = AppLifecycleListener(onStateChange: (s) => s != AppLifecycleState.resumed || front.isCompleted ? null : front.complete());
+      await front.future;
+      listener.dispose();
+      if (_closing == null) store = await _read();
+    }
+    if (store == null) {
+      _log.warn('storage cannot be read, so this launch keeps nothing and sends without a device id');
+      _memory = true;
+      return;
+    }
+    // The engine the person sees owns storage: one a push or a background task started first hands it over.
+    if (!store.writable && _state == AppLifecycleState.resumed) await store.claim();
+    _store = store;
+    _kv.addAll(store.kv);
+    if (store.writable) return;
+    final listener = AppLifecycleListener(onResume: () => unawaited(_claim()));
+    _watching.add(listener.dispose);
+  }
+
+  Future<void> _claim() async {
+    final store = _store;
+    if (store == null || store.writable || _closing != null) return;
+    if (!await store.claim() || _closing != null) return;
+    _kv
+      ..clear()
+      ..addAll(store.kv);
+    _open = false;
+    _props.clear();
+    _guard('consent', () => _begin(_kv['tsl_consent']));
+  }
+
+  /// Another engine claimed storage: what is stored is its to send now, and what is not yet saved is written first.
+  void _lost() {
+    save();
+    final d = _d;
+    if (d == null) return;
+    final stored = [for (final r in d.routes) ...r.q.where((e) => e.file != null)];
+    for (final e in stored) {
+      e.file = null;
+    }
+    d.remove(stored);
+  }
+
+  /// Another browser tab changed the identity: a logout, a reset or a consent decision there holds here too.
+  void _external(Map<String, String> stored) => _guard('storage', () {
+        final device = _kv['tsl_did'];
+        _kv
+          ..removeWhere((k, _) => !_changed.contains(k))
+          ..addAll({for (final MapEntry(:key, :value) in stored.entries) if (!_changed.contains(key)) key: value});
+        final consent = _kv['tsl_consent'];
+        if (consent == '0' && _consent != TasalioConsent.denied) return _setConsent(TasalioConsent.denied);
+        if (consent == '1' && _consent != TasalioConsent.granted) return _setConsent(TasalioConsent.granted);
+        if (!_open) return;
+        _user = validId(_kv['tsl_uid']);
+        _props.clear();
+        try {
+          _props.addAll((jsonDecode(_kv['tsl_props'] ?? '{}') as Map).cast<String, Object?>());
+        } catch (_) {
+          // unreadable registered properties start empty
+        }
+        if (_kv['tsl_did'] != device) _ses = null;
+      });
 
   /// The store, or null when storage is there and cannot be read: that is never an empty storage.
   Future<Store?> _read() async {
     try {
-      return await Store.open(Tasalio.storageDirectory, (fnv('${_o.key}|$_host') * 0xffffffff).round().toRadixString(36), _log);
+      return await Store.open(Tasalio.storageDirectory, (fnv('${_o.key}|$_host') * 0xffffffff).round().toRadixString(36), _log,
+          onLost: _lost, onChange: _external);
     } catch (e) {
       _log.debug('storage could not be opened: ${describe(e)}');
       return null;
@@ -275,54 +374,53 @@ class TasalioClient {
   Uri _url(String path, [bool zipped = false]) =>
       Uri.parse(kIsWeb ? '$_host$path?_k=${Uri.encodeQueryComponent(_o.key!)}${zipped ? '&compression=gzip' : ''}' : '$_host$path');
 
+  /// Nothing is sent before this answers or fails. The answer is kept for its `max-age`, so the next launch starts
+  /// from it while it asks again.
   Future<void> _config() async {
-    Object? body;
     try {
       final headers = kIsWeb ? const <String, String>{} : {'Authorization': 'Bearer ${_o.key}', 'User-Agent': _userAgent};
       final res = await _sending(() => _net.send('GET', _url('/v1/config'), headers, const [])).timeout(Duration(milliseconds: _o.requestTimeoutMs));
-      if (res.status == 200) body = jsonDecode(res.body);
+      final body = res.status == 200 ? jsonDecode(res.body) : null;
+      if (body is! Map) return;
+      _guard('remote config', () => _apply(body));
+      final age = int.tryParse(RegExp(r'max-age=(\d+)').firstMatch(res.headers['cache-control'] ?? '')?[1] ?? '') ?? 0;
+      if (_open && age > 0) _set('tsl_config', jsonEncode({'until': nowMs() + age * 1000, 'body': body}));
     } catch (_) {
       // the local options stand
+    } finally {
+      _configured.complete();
     }
-    final b = body;
-    if (b is Map) _guard('remote config', () => _apply(b));
   }
 
-  /// The server turns things down or fills what the code left unset; it never raises what the code set (spec section 22).
+  void _cachedConfig() {
+    final cached = jsonDecode(_kv['tsl_config'] ?? 'null');
+    if (cached is Map && cached['body'] is Map && (cached['until'] is num) && (cached['until'] as num) > nowMs()) _apply(cached['body'] as Map);
+  }
+
+  /// Each config replaces the last (spec section 22): the server turns things down or fills what the code left
+  /// unset, never above what the code set, and one that no longer turns something down gives the code's value back.
   void _apply(Map body) {
     final d = _d;
-    if (d == null) return;
+    if (d == null || _closing != null) return;
     final floor = body['min_sdk_version'];
     final wanted = floor is Map ? str(floor[lib] ?? '') : '';
-    final off = body['enabled'] == false;
-    if (off || (wanted.isNotEmpty && _newer(wanted, sdkVersion))) {
-      if (!off) _log.warn('this SDK ($lib $sdkVersion) is below the project\'s minimum version $wanted and sends nothing; please upgrade');
-      for (final r in d.routes) {
-        r.q.clear();
-      }
-      d.stopped = true;
-      d.dispose();
-      _d = null;
-      _dirty();
-      return;
-    }
+    final below = wanted.isNotEmpty && _newer(wanted, sdkVersion);
+    if (below) _log.warn('this SDK ($lib $sdkVersion) is below the project\'s minimum version $wanted and sends nothing; please upgrade');
+    d.stopped = _off = below || body['enabled'] == false;
+    if (_off) d.remove([for (final r in d.routes) ...r.q]);
     final services = body['services'] is Map ? body['services'] as Map : const {};
-    if (services['events'] == false) {
-      _events = false;
-      d.remove(d.route('event').q.where((e) => e.c == 'event').toList());
-    }
-    if (services['errors'] == false) {
-      _errors = false;
-      d.remove(d.route('error').q.toList());
-    }
-    double rate(String key, double? given, double current) {
+    _events = _o.events && services['events'] != false;
+    _errors = _o.errors && services['errors'] != false;
+    if (!_events) d.remove(d.route('event').q.where((e) => e.c == 'event').toList());
+    if (!_errors) d.remove(d.route('error').q.toList());
+    double rate(String key, double? given, double code) {
       final v = body[key];
-      return v is num && v >= 0 && v <= 1 ? (given == null ? v.toDouble() : min(v.toDouble(), current)) : current;
+      return v is num && v >= 0 && v <= 1 ? (given == null ? v.toDouble() : min(v.toDouble(), code)) : code;
     }
 
-    _eventRate = rate('event_sample_rate', _o.eventSampleRate, _eventRate);
-    _errorRate = rate('error_sample_rate', _o.errorSampleRate, _errorRate);
-    _tracesRate = rate('traces_sample_rate', _o.tracesSampleRate, _tracesRate);
+    _eventRate = rate('event_sample_rate', _o.eventSampleRate, _code.event);
+    _errorRate = rate('error_sample_rate', _o.errorSampleRate, _code.error);
+    _tracesRate = rate('traces_sample_rate', _tracesGiven, _code.traces);
     _emit('config', body);
   }
 
@@ -391,17 +489,24 @@ class TasalioClient {
     }
   }
 
-  /// Runs [fn] now, or once storage has been read. While that waits for the app to be opened, the oldest call
-  /// makes room for the newest.
-  void _when(void Function() fn) {
+  /// Runs [fn] now, or once storage has been read, as made now. While that waits for the app to be opened, the
+  /// oldest call makes room for the newest, and a record it would have made is counted under its [category].
+  void _when(void Function() fn, [String? category]) {
     final w = _waiting;
     if (w == null) {
       _guard('call', fn);
       return;
     }
-    if (w.length >= _o.maxQueueSize) w.removeAt(0);
-    w.add(fn);
+    if (w.length >= _o.maxQueueSize) {
+      final (_, dropped, _) = w.removeAt(0);
+      if (dropped != null) _d?.count('queue_overflow', dropped);
+    }
+    w.add((fn, category, (at: DateTime.now(), trace: _trace, screen: _screen)));
   }
+
+  DateTime get _now => _then?.at ?? DateTime.now();
+
+  _Trace get _current => _then?.trace ?? _trace;
 
   void _emit(String event, [Object? payload]) {
     if (_inside > 0) return;
@@ -495,11 +600,14 @@ class TasalioClient {
   void _set(String key, String value) {
     if (_kv[key] == value) return;
     _kv[key] = value;
+    _changed.add(key);
     _dirty();
   }
 
   void _del(String key) {
-    if (_kv.remove(key) != null) _dirty();
+    if (_kv.remove(key) == null) return;
+    _changed.add(key);
+    _dirty();
   }
 
   void _dirty() => _saveTimer ??= Timer(const Duration(seconds: 1), save);
@@ -510,7 +618,8 @@ class TasalioClient {
     _saveTimer = null;
     final store = _store;
     if (store == null) return Future.value();
-    store.saveKv(Map.of(_kv));
+    store.saveKv(Map.of(_kv), {..._changed});
+    _changed.clear();
     return store.settle();
   }
 
@@ -526,6 +635,7 @@ class TasalioClient {
   /// `<id>.<start>.<last activity>`, in memory only: a cold start is a new session (spec section 4.5), and a
   /// clock that goes back ends it. Work in the background, a push or a sync, carries the session it finds and
   /// neither extends nor starts one, so a phone in a pocket is not a day-long visit.
+  /// A session that ends starts a new trace (spec section 4.4).
   String? _session() {
     if (!_open || _memory) return null;
     final t = nowMs();
@@ -534,8 +644,8 @@ class TasalioClient {
     final start = int.tryParse(parts.elementAtOrNull(1) ?? '') ?? 0;
     final last = int.tryParse(parts.elementAtOrNull(2) ?? '') ?? 0;
     final alive = id.isNotEmpty && t - last < _o.sessionTimeoutMs && t - start < _o.sessionMaxMs && t >= last - 1000;
-    final state = WidgetsBinding.instance.lifecycleState;
-    if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused || state == AppLifecycleState.detached) return alive ? id : null;
+    if (!_foreground) return alive ? id : null;
+    if (!alive && id.isNotEmpty) _trace = _newTrace();
     final sid = alive ? id : uuid();
     _ses = '$sid.${alive ? start : t}.$t';
     return sid;
@@ -570,6 +680,7 @@ class TasalioClient {
       .._context = {}
       .._crumbs = [];
     _ses = null;
+    _trace = _newTrace();
     if (_open) {
       _del('tsl_uid');
       _del('tsl_props');
@@ -589,7 +700,7 @@ class TasalioClient {
       _openStore();
     } else {
       if (_open) {
-        ['tsl_did', 'tsl_uid', 'tsl_props'].forEach(_del);
+        ['tsl_did', 'tsl_uid', 'tsl_props', 'tsl_config'].forEach(_del);
         _store?.clear();
         for (final r in _d?.routes ?? const []) {
           for (final e in r.q) {
@@ -608,11 +719,14 @@ class TasalioClient {
 
   // The record pipeline (spec section 14).
 
-  Props _context() => {
-        ...(_info ??= {...?_guard('device context', about), ...appVersion(Tasalio.build())}),
-        if (_screen != null) r'$screen_name': _screen,
-        if (_screen != null) r'$route': _screen,
-      };
+  Props _context() {
+    final screen = _then == null ? _screen : _then!.screen;
+    return {
+      ...(_info ??= {...?_guard('device context', about), ...appVersion(Tasalio.build())}),
+      r'$screen_name': ?screen,
+      r'$route': ?screen,
+    };
+  }
 
   String? _noise(Props record) {
     final top = (record['exceptions'] as List?)?.firstOrNull;
@@ -678,7 +792,17 @@ class TasalioClient {
     final who = _actor();
     final context = {..._context(), ...?campaign};
     final payload = clean({..._props, ...?properties}, _redact, keys: maxProps - context.length - 5);
-    final record = {'name': name, 'event_id': _eventId(eventId), 'timestamp': iso(timestamp), ...who, 'payload': payload, 'context': context};
+    final trace = _current;
+    final record = {
+      'name': name,
+      'event_id': _eventId(eventId),
+      'timestamp': iso(timestamp ?? _now),
+      ...who,
+      'trace_id': trace.id,
+      'span_id': trace.span,
+      'payload': payload,
+      'context': context,
+    };
     _submit('event', record, _o.beforeTrack, _eventRate, who['user_id'] ?? who['device_id']);
   }
 
@@ -700,7 +824,7 @@ class TasalioClient {
     _submit('identify', {
       'device_id': ?who['device_id'],
       'user_id': ?id,
-      'timestamp': iso(),
+      'timestamp': iso(_now),
       if (parsed.set.isNotEmpty) r'$set': parsed.set,
       if (parsed.setOnce.isNotEmpty) r'$set_once': parsed.setOnce,
       if (parsed.unset.isNotEmpty) r'$unset': parsed.unset,
@@ -753,13 +877,13 @@ class TasalioClient {
     final scope = _scope;
     final record = <String, Object?>{
       'event_id': _eventId(eventId),
-      'timestamp': iso(timestamp),
+      'timestamp': iso(timestamp ?? _now),
       'level': level,
       'environment': _o.environment,
       'release': ?_release,
       ...who,
-      'trace_id': _trace.id,
-      'span_id': _trace.span,
+      'trace_id': _current.id,
+      'span_id': _current.span,
       'exceptions': e.exceptions,
       if (e.image != null) 'debug_meta': {'images': [e.image]},
       'mechanism': {'type': mechanism, 'handled': handled, 'synthetic': e.synthetic},
@@ -862,12 +986,13 @@ class TasalioClient {
   /// [eventId], a UUID, makes a retry of the same call the same event; [timestamp] is when it happened, when
   /// that is not now.
   void track(String name, [Map<String, Object?>? properties, String? eventId, DateTime? timestamp]) =>
-      _when(() => _track(name, properties, eventId: eventId, timestamp: timestamp));
+      _when(() => _track(name, properties, eventId: eventId, timestamp: timestamp), 'event');
 
-  /// A screen view: `$screen` with the screen's name, which also becomes `$route` on what follows, and a new trace.
+  /// A screen view: `$screen` with the screen's name, which also becomes `$route` on what follows, and a new trace,
+  /// which requests made from now on carry even before storage is read.
   /// A name that is a path or a link is reduced like a page URL (spec section 19.5): no query or fragment, each
   /// email or token segment `*`, its campaign parameters in the event's context.
-  void screen(String name, [Map<String, Object?>? properties]) => _when(() {
+  void screen(String name, [Map<String, Object?>? properties]) => _guard('screen', () {
         final from = campaign(name);
         name = reduceScreen(name);
         if (name.isEmpty) return _log.warn('screen needs a name; nothing was sent');
@@ -875,7 +1000,7 @@ class TasalioClient {
         _page.addBreadcrumb(category: 'navigation', data: {'from': ?_screen, 'to': name});
         _screen = name;
         _trace = _newTrace();
-        _track(r'$screen', {...?properties, r'$screen_name': name}, internal: true, campaign: from);
+        _when(() => _track(r'$screen', {...?properties, r'$screen_name': name}, internal: true, campaign: from), 'event');
       });
 
   /// `$deep_link` for a URL that opened the app, with `$url` reduced like a page URL and its campaign parameters
@@ -887,7 +1012,7 @@ class TasalioClient {
         if (url.isEmpty || (reduced == _link.$1 && t - _link.$2 < 1000)) return;
         _link = (reduced, t);
         _track(r'$deep_link', {r'$url': reduced}, internal: true, campaign: campaign(url));
-      });
+      }, 'event');
 
   /// Links this device to a person and sets traits. A number is an id too.
   void identify(Object userId, {Map<String, Object?>? set, Map<String, Object?>? setOnce}) => _when(() {
@@ -902,11 +1027,11 @@ class TasalioClient {
         _setUser(id);
         if (_actor()['user_id'] == null) return;
         _traits(id, set, setOnce, null);
-      });
+      }, 'identify');
 
-  void setTraits({Map<String, Object?>? set, Map<String, Object?>? setOnce}) => _when(() => _traits(null, set, setOnce, null));
+  void setTraits({Map<String, Object?>? set, Map<String, Object?>? setOnce}) => _when(() => _traits(null, set, setOnce, null), 'identify');
 
-  void unsetTraits(List<String> keys) => _when(() => _traits(null, null, null, keys));
+  void unsetTraits(List<String> keys) => _when(() => _traits(null, null, null, keys), 'identify');
 
   /// `setUser(null)` is `reset()`: logout.
   void setUser(Object? userId) => _when(() => _setUser(userId));
@@ -956,7 +1081,7 @@ class TasalioClient {
             () => _capture(error, stackTrace, handled, level.name, mechanism, tags, context, fingerprint, eventId: eventId, timestamp: timestamp)) ??
         '';
     if (_waiting == null) return run();
-    _when(run);
+    _when(run, 'error');
     return '';
   }
 
@@ -974,7 +1099,7 @@ class TasalioClient {
     }
 
     if (_waiting == null) return run();
-    _when(run);
+    _when(run, 'error');
     return '';
   }
 
@@ -985,7 +1110,7 @@ class TasalioClient {
     if (_inside > 0 || Zone.current[_sendingKey] == this || !(_front?.isCompleted ?? true)) return false;
     if (!_go.isCompleted && _waiting != null) await _go.future;
     final d = _d;
-    if (d == null) return true;
+    if (d == null || _off) return true;
     if (_closing != null || d.stopped) return false;
     _emit('flush');
     final p = d.flush(true);
@@ -1008,15 +1133,12 @@ class TasalioClient {
       if (d == null) return true;
       if (!(_front?.isCompleted ?? true)) _front!.complete();
       if (!_go.isCompleted) await _go.future;
-      if (d.stopped) return false;
-      _emit('flush');
-      final ok = await d.flush(true).timeout(Duration(milliseconds: timeoutMs ?? _o.shutdownTimeoutMs), onTimeout: () => false);
-      for (final r in d.routes) {
-        for (final e in r.q) {
-          d.count('send_error', e.c);
-        }
+      var ok = _off;
+      if (!d.stopped) {
+        _emit('flush');
+        ok = await d.flush(true).timeout(Duration(milliseconds: timeoutMs ?? _o.shutdownTimeoutMs), onTimeout: () => false);
+        if (d.size > 0) _log.warn('${d.size} record(s) were still unsent at close; they are kept for the next launch');
       }
-      if (d.size > 0) _log.warn('${d.size} record(s) were still unsent at close; they are kept for the next launch');
       d.stopped = true;
       d.dispose();
       await save();
@@ -1039,26 +1161,29 @@ class TasalioClient {
   /// Replay is not in this SDK yet.
   String? getReplayId() => null;
 
-  /// `traceparent` and `baggage` for a request to [url] when it matches `tracePropagationTargets`, else nothing.
-  /// [baggage] is the request's own, kept in front of Tasalio's entries. A request that already carries a
-  /// [traceparent] keeps it: the app's own trace is never replaced, and gets no `tracestate` of ours.
+  /// `traceparent` and `baggage` for a request to [url] when its host is one of `tracePropagationTargets` or a
+  /// subdomain of one, else nothing (spec section 4.4). The parent id is the span id the app's own records carry
+  /// on this screen. [baggage] is the request's own: its members are kept and Tasalio's added once; with no identity,
+  /// as before storage is read, it is left as it is. A request that already carries a [traceparent] keeps it, and
+  /// gets no `tracestate` of ours.
   Map<String, String> traceHeaders(Object url, [String? baggage, String? traceparent]) =>
       _guard('traceHeaders', () {
-        final u = str(url);
-        final targets = _o.tracePropagationTargets;
-        final aimed = matches(targets, u) || matches(targets, Uri.tryParse(u)?.host ?? '');
-        if (_d == null || _waiting != null || u.startsWith(_host) || !aimed) return const <String, String>{};
-        final ids = _actor();
-        final kept = [
-          for (final p in (baggage ?? '').split(',').map((p) => p.trim()))
-            if (p.isNotEmpty && !p.startsWith('tasalio.')) p,
+        final u = url is Uri ? url : Uri.tryParse(str(url));
+        if (_d == null || u == null || '$u'.startsWith(_host) || !aimedAt(_o.tracePropagationTargets, u)) return const <String, String>{};
+        final own = traceparent == null || traceparent.trim().isEmpty;
+        final ids = _waiting == null ? _actor() : const <String, String>{};
+        final ours = [
           for (final k in ['device_id', 'session_id'])
             if (ids[k] != null) 'tasalio.$k=${Uri.encodeComponent(ids[k]!)}',
         ];
-        final own = traceparent == null || traceparent.trim().isEmpty;
         return {
-          if (own) 'traceparent': '00-${_trace.id}-${hex(8)}-${_trace.sampled ? '01' : '00'}',
-          if (kept.isNotEmpty) 'baggage': kept.join(','),
+          if (own) 'traceparent': '00-${_trace.id}-${_trace.span}-${_trace.sampled ? '01' : '00'}',
+          if (ours.isNotEmpty)
+            'baggage': [
+              for (final p in (baggage ?? '').split(',').map((p) => p.trim()))
+                if (p.isNotEmpty && !p.startsWith('tasalio.')) p,
+              ...ours,
+            ].join(','),
           if (own) 'tracestate': ?_trace.state,
         };
       }) ??
@@ -1066,25 +1191,11 @@ class TasalioClient {
 
   /// Reports uncaught errors of an isolate the app spawned, until it exits or the returned function is called.
   /// The root isolate is covered by the error handlers; Tasalio calls inside another isolate do nothing there.
-  void Function() watchIsolate(Isolate isolate) =>
+  void Function() watchIsolate(Object isolate) =>
       _guard('watchIsolate', () {
-        late final RawReceivePort errors, exit;
-        void stop() {
-          _watching.remove(stop);
-          _guard('watchIsolate', () => isolate.removeErrorListener(errors.sendPort));
-          errors.close();
-          exit.close();
-        }
-
-        errors = RawReceivePort((Object? message) {
-          if (message is! List || message.length != 2) return;
-          final stack = str(message[1] ?? '');
-          captureException(RemoteError(str(message[0]), stack), stackTrace: StackTrace.fromString(stack), handled: false, mechanism: 'uncaught');
-        });
-        exit = RawReceivePort((_) => stop());
+        late final void Function() stop;
+        stop = watchErrors(isolate, (e, s) => captureException(e, stackTrace: s, handled: false, mechanism: 'uncaught'), () => _watching.remove(stop));
         _watching.add(stop);
-        isolate.addErrorListener(errors.sendPort);
-        isolate.addOnExitListener(exit.sendPort);
         return stop;
       }) ??
       () {};
@@ -1211,6 +1322,6 @@ abstract final class Tasalio {
   static String? getReplayId() => null;
   static Map<String, String> traceHeaders(Object url, [String? baggage, String? traceparent]) =>
       _client?.traceHeaders(url, baggage, traceparent) ?? const {};
-  static void Function() watchIsolate(Isolate isolate) => _get()?.watchIsolate(isolate) ?? () {};
+  static void Function() watchIsolate(Object isolate) => _get()?.watchIsolate(isolate) ?? () {};
   static void addIntegration(TasalioIntegration integration) => _get()?.use(integration);
 }

@@ -73,7 +73,7 @@ void main() {
     n['queue_bytes_at_1000_of_1kib'] = files.fold<int>(0, (s, f) => s + f.lengthSync());
     n['queued'] = files.length;
 
-    final d = Dispatcher(send: (_, _, _) async => noReply, log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 1 << 20, added: (_) {}, removed: (_) {});
+    final d = Dispatcher(send: (_, _, _) async => (status: 0, body: null, retryAfter: 0, categories: '', html: false, cut: false), log: Log((_, _) {}, false), maxQueueSize: 1000, maxBytes: 1 << 20, added: (_) {}, removed: (_) {});
     for (final f in files) {
       d.push('event', f.readAsStringSync());
     }

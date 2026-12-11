@@ -44,7 +44,6 @@ class TasalioOptions {
     this.maxErrorsPerMinute = 100,
     this.requestTimeoutMs = 10000,
     this.shutdownTimeoutMs = 2000,
-    this.sendDefaultPii = false,
     this.redactedKeys = const [],
     this.redactValues = const [],
     this.ignoreErrors = const [],
@@ -117,9 +116,6 @@ class TasalioOptions {
   /// The whole budget of `close()`.
   final int shutdownTimeoutMs;
 
-  /// Accepted for parity with the other SDKs; the app sends no IPs, cookies or bodies either way.
-  final bool sendDefaultPii;
-
   /// Added to the built-in list of keys whose values become `[Filtered]`. A string is words (`'customer ref'`
   /// matches `customerRef` and `customer_ref`); a `RegExp` is matched against the key as written.
   final List<Pattern> redactedKeys;
@@ -137,7 +133,7 @@ class TasalioOptions {
   /// `false` drops the default error handlers and lifecycle events.
   final bool defaultIntegrations;
 
-  /// Hosts (substrings or `RegExp`s of the URL) that receive `traceparent` and `baggage`. None by default.
+  /// Hosts that receive `traceparent` and `baggage`, with their subdomains, or `RegExp`s of the whole URL. None by default.
   final List<Pattern> tracePropagationTargets;
 
   /// Packages whose frames are the app's own even when excluded.

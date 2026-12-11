@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+Implements SDK spec 1.6.0.
+
+### Breaking
+
+- `tracePropagationTargets` strings match a request's host and its subdomains, never a host that only contains them; a `RegExp` is tested against the whole URL.
+- `watchIsolate` takes an `Object`, so the package no longer imports `dart:isolate` and builds for the web and WebAssembly.
+- `sendDefaultPii` is gone: it never changed anything.
+
+### Behaviour
+
+- Events carry the screen's `trace_id` and `span_id`, and the `traceparent` sent to your API names that span instead of a fresh random one.
+- A session that ends, by idle timeout, max age or `reset()`, starts a new trace at once.
+- A request made before storage is read carries `traceparent`; `baggage` waits for the identity, and an app's own `baggage` gains Tasalio's members once, never an empty header.
+- A call made before storage is read keeps the time, trace and screen it was made at; calls past `maxQueueSize` while waiting are counted `queue_overflow`, and stored records too old or too damaged to send are counted.
+- The engine the person sees takes storage over from a push or background engine that opened it first, so its logout and opt-out are kept. An owner that is busy keeps storage; only one that has ended loses it.
+- An engine with no view never starts or extends a session; without a binding, `flush` and `close` answer instead of waiting forever.
+- On the web each tab writes only the identity keys it changed and follows the other tabs' changes.
+- Nothing is sent before remote config answers or fails; its answer is kept for its `max-age`. A kill switch deletes the queue on disk too, and a later config that lifts a restriction gives the code's own value back.
+- An uncaught error of a watched isolate keeps its type (`StateError`, `FormatException`, your own class) instead of `RemoteError`.
+- `/v1/errors` `suppressed` and `capped` counts are logged.
+- A body over 16 KiB is compressed off the UI isolate (it was 64 KiB).
+- Redaction: connection strings with an empty user or an `@` in the password, and letters-only `Basic` credentials.
+
 ## 0.3.0
 
 Implements SDK spec 1.5.0.
